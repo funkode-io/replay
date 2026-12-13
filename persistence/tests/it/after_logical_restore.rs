@@ -3,9 +3,11 @@
 //! cluster's transaction ids (funkode-io/replay#355).
 //!
 //! No test runs `pg_dump`: the defect is the state a restore leaves, and the tests
-//! reproduce it directly by shifting every stored transaction id far above the server's
+//! reproduce it directly by shifting every stored transaction id above the server's
 //! counter, which is what a dump of a cluster whose counter ran ahead looks like once
-//! restored. Every assertion is on what an operator can see: the columns themselves, the
+//! restored. Most tests shift far enough that the counter never gets there; the one that
+//! shows nothing is applied twice shifts a little and moves the counter past the dump's
+//! ids. Every assertion is on what an operator can see: the columns themselves, the
 //! report, the view, and the commands the Policy dispatched.
 
 use std::time::Duration;
@@ -22,18 +24,23 @@ use common::migrations::{through as migrations_through, MIGRATOR};
 use common::policy_harness::{
     PolicyDaemonHarness, Probe, ProbeCommand, ProbeEvent, ProbeUrn, OBSERVE_TIMEOUT,
 };
-use common::postgres_image::{postgres_database, TestDatabase};
+use common::postgres_image::{postgres_database, start_postgres_server, TestDatabase};
 
-/// The production safety net, far enough away that the sweep and the place are what
-/// deliver after the restore, not the comparison.
+/// The production cadence of the recurring comparison, far enough away that none runs in
+/// a test's window: after the restore, the sweep or the leader-start comparison delivers
+/// what is past the Policy's cursor, and its places deliver the rest.
 const SAFETY_NET: Duration = Duration::from_secs(300);
 
 /// The last migration before 0038 added the horizon columns and the marks table.
 const BEFORE_CATCH_UP: i64 = 37;
 
-/// How far above the server's counter the simulated dump's ids sit. A cluster hands out
-/// a few ids per transaction, so no test reaches this.
+/// How far above the server's counter the simulated dump's ids sit in the tests on the
+/// shared server. A cluster hands out a few ids per transaction, so no test reaches this.
 const FAR_AHEAD: u64 = 1 << 40;
+
+/// How far above the server's counter the simulated dump's ids sit in the test that moves
+/// the counter past them: a distance the test burns one id at a time.
+const A_LITTLE_AHEAD: u64 = 1_000;
 
 /// Upper bound on the rows any observation reads: these tests write a handful of events.
 const OBSERVATION_LIMIT: i64 = 1_000;
@@ -46,8 +53,8 @@ const SENTINEL: &str = "0";
 const LEDGER: &str = "ledger";
 
 /// The stream appended to once while the Policy runner is down, and never again: after the
-/// restore its one event is past the Policy's cursor, carrying the sentinel, and only the
-/// sweep can find it.
+/// restore its one event is past the Policy's cursor, carrying the sentinel. The sweep or
+/// the leader-start comparison delivers it; `swept_through` is what shows the sweep saw it.
 const SIDE: &str = "side";
 
 /// The stream id `stream` is appended under, as the log and the Policy's places hold it.
@@ -172,6 +179,14 @@ fn echo(event: &replay_persistence::ObservedEvent<ProbeEvent>) -> Vec<Dispatch> 
     }
 }
 
+/// The call under test, on a migrated schema.
+async fn reset_after_restore(pool: &PgPool) -> RestoreReport {
+    PostgresEventStore::builder(pool.clone())
+        .after_logical_restore()
+        .await
+        .expect("the call must succeed on a migrated schema")
+}
+
 // ── Observations ─────────────────────────────────────────────────────────────
 
 /// Every event's commit stamp, as text, in `global_position` order.
@@ -213,11 +228,14 @@ async fn view_rows(pool: &PgPool) -> (i64, i64) {
         .expect("reading the view must succeed")
 }
 
+// ── The simulated restore ────────────────────────────────────────────────────
+
 /// Leave the database as a restore of an old cluster's dump leaves it: every stored
-/// transaction id shifted far above this server's counter. Stamps, horizons and marks
-/// keep their relative order, as a dump keeps it.
-async fn shift_stored_transaction_ids_far_ahead(pool: &PgPool) {
-    let shift = FAR_AHEAD.to_string();
+/// transaction id `shift` above where this server assigned it, so above its counter.
+/// Stamps, horizons and marks keep their relative order, as a dump keeps it. Returns the
+/// highest stamp the events carry afterwards.
+async fn shift_stored_transaction_ids(pool: &PgPool, shift: u64) -> i64 {
+    let shift = shift.to_string();
     for statement in [
         "UPDATE events SET commit_txid = (commit_txid::text::bigint + $1::bigint)::text::xid8",
         "UPDATE projections \
@@ -232,21 +250,49 @@ async fn shift_stored_transaction_ids_far_ahead(pool: &PgPool) {
             .await
             .expect("simulating the restore must succeed");
     }
-}
-
-/// Whether every stamp names a transaction this server has not reached.
-async fn every_stamp_is_far_ahead(pool: &PgPool) -> bool {
-    sqlx::query_scalar("SELECT NOT EXISTS (SELECT 1 FROM events WHERE commit_txid < $1::xid8)")
-        .bind(FAR_AHEAD.to_string())
+    assert!(
+        every_stamp_is_ahead_of_the_counter(pool).await,
+        "the simulated dump's ids sit above this server's counter"
+    );
+    sqlx::query_scalar("SELECT MAX(commit_txid::text::bigint) FROM events")
         .fetch_one(pool)
         .await
-        .expect("reading the stamps must succeed")
+        .expect("reading the highest stamp must succeed")
+}
+
+/// Whether every stamp names a transaction this server has not reached. Read off a
+/// snapshot, which takes no transaction id of its own.
+async fn every_stamp_is_ahead_of_the_counter(pool: &PgPool) -> bool {
+    sqlx::query_scalar(
+        "SELECT NOT EXISTS (SELECT 1 FROM events \
+                             WHERE commit_txid < pg_snapshot_xmax(pg_current_snapshot()))",
+    )
+    .fetch_one(pool)
+    .await
+    .expect("reading the stamps must succeed")
+}
+
+/// Move the server's counter past `stamp`, one transaction id per transaction, as a
+/// cluster does over time. Bounded: each round trip takes exactly one id, and the counter
+/// starts within `A_LITTLE_AHEAD` of `stamp`.
+async fn burn_transaction_ids_past(pool: &PgPool, stamp: i64) {
+    let at_most = 2 * A_LITTLE_AHEAD;
+    for _ in 0..at_most {
+        let now: i64 = sqlx::query_scalar("SELECT pg_current_xact_id()::text::bigint")
+            .fetch_one(pool)
+            .await
+            .expect("taking a transaction id must succeed");
+        if now > stamp {
+            return;
+        }
+    }
+    panic!("the counter did not pass {stamp} in {at_most} transactions");
 }
 
 // ── The restored database ────────────────────────────────────────────────────
 
-/// A database as the operator finds it right after the call: the harness's Policy runner is
-/// stopped, nothing is deployed yet.
+/// A database as a restore into another cluster leaves it, migrated, before the operator
+/// makes the call: the harness's Policy runner is stopped, nothing is deployed yet.
 struct RestoredDatabase {
     harness: PolicyDaemonHarness,
     pool: PgPool,
@@ -257,14 +303,12 @@ struct RestoredDatabase {
     side_pinged: i64,
     /// How many applied marks the appends left before the restore.
     marks_before: i64,
-    /// What the call reported.
-    report: RestoreReport,
 }
 
-/// The shape every test below starts from: a store with an inline projection and a Policy
-/// run before the backup; one more append while the Policy runner is down; the restore
-/// lands in a cluster whose counter is far below the dump's ids; the operator migrates
-/// (already done here) and calls `after_logical_restore()`.
+/// The shape the tests through the Policy harness start from: a store with an inline
+/// projection and a Policy run before the backup; one more append while the Policy runner
+/// is down; the restore lands in a cluster whose counter is far below the dump's ids; the
+/// operator has migrated and is about to call `after_logical_restore()`.
 async fn restored_database() -> RestoredDatabase {
     let mut harness = PolicyDaemonHarness::start("after_logical_restore", |builder, policy| {
         builder
@@ -313,16 +357,9 @@ async fn restored_database() -> RestoredDatabase {
     let marks_before = marks(&pool).await;
     assert!(marks_before > 0, "the appends left marks");
 
-    // Simulate the state a restore into another cluster leaves: the dump's ids far above
-    // the new counter.
-    shift_stored_transaction_ids_far_ahead(&pool).await;
-    assert!(every_stamp_is_far_ahead(&pool).await);
-
-    // Migrated, then the call.
-    let report = PostgresEventStore::builder(pool.clone())
-        .after_logical_restore()
-        .await
-        .expect("the call must succeed on a migrated schema");
+    // The state a restore into another cluster leaves: the dump's ids far above the new
+    // counter. The schema is already migrated.
+    shift_stored_transaction_ids(&pool, FAR_AHEAD).await;
 
     RestoredDatabase {
         harness,
@@ -330,7 +367,6 @@ async fn restored_database() -> RestoredDatabase {
         ledger_pinged,
         side_pinged,
         marks_before,
-        report,
     }
 }
 
@@ -343,9 +379,11 @@ async fn the_call_restamps_every_event_clears_every_horizon_and_drops_every_mark
     let restored = restored_database().await;
     let pool = &restored.pool;
 
+    let report = reset_after_restore(pool).await;
+
     let events = event_count(pool).await;
     assert_eq!(
-        restored.report,
+        report,
         RestoreReport {
             events_restamped: events as u64,
             projections_cleared: 1,
@@ -367,6 +405,7 @@ async fn the_call_restamps_every_event_clears_every_horizon_and_drops_every_mark
 async fn a_second_call_before_the_deploy_reports_zeros_and_changes_nothing_postgres_test() {
     let restored = restored_database().await;
     let pool = &restored.pool;
+    reset_after_restore(pool).await;
     let stamps_before = stamps(pool).await;
 
     let again = PostgresEventStore::builder(pool.clone())
@@ -383,14 +422,16 @@ async fn a_second_call_before_the_deploy_reports_zeros_and_changes_nothing_postg
 }
 
 /// The case the issue raises: a restored event past the Policy's cursor, in a stream
-/// nothing touches again, is still delivered — the sweep finds it by position, the restamp
-/// does not hide it. The stream the Policy had a place in is picked up from that place.
+/// nothing touches again, is still delivered — the sweep or the leader-start comparison
+/// finds it by position, the restamp does not hide it, and the sweep is shown to have
+/// passed it. The stream the Policy had a place in is picked up from that place.
 #[tokio::test]
-async fn after_the_call_the_policy_resumes_from_its_place_postgres_test() {
+async fn the_policy_receives_a_restored_event_and_resumes_from_its_place_postgres_test() {
     let mut restored = restored_database().await;
     let pool = restored.pool.clone();
     let mut pinged = restored.ledger_pinged.clone();
     pinged.push(restored.side_pinged);
+    reset_after_restore(&pool).await;
 
     // Deploy: the store, then the Policy runner.
     let store = store_with_view(&pool, 1).await;
@@ -408,6 +449,14 @@ async fn after_the_call_the_policy_resumes_from_its_place_postgres_test() {
         Some(1),
         "the Policy's place in the side stream is its one event"
     );
+    // Only the sweep moves `discovered_through` once the runner is up, so this is what
+    // shows the sweep saw the restamped event, whichever path dispatched it first.
+    restored
+        .harness
+        .observe("the sweep to pass the side ping", || async {
+            (restored.harness.swept_through().await >= Some(restored.side_pinged)).then_some(())
+        })
+        .await;
 
     // New appends to the stream the Policy had a place in.
     for tag in ["four", "five"] {
@@ -431,8 +480,8 @@ async fn after_the_call_the_policy_resumes_from_its_place_postgres_test() {
     assert_eq!(
         caused_by, pinged,
         "each ping was received once: the three before the restore stay received, the one \
-         past the cursor is found by the sweep, the two after it are delivered from the \
-         Policy's place"
+         past the cursor is delivered by the sweep or the leader-start comparison, the two \
+         after it are delivered from the Policy's place"
     );
     restored
         .harness
@@ -448,18 +497,46 @@ async fn after_the_call_the_policy_resumes_from_its_place_postgres_test() {
     restored.harness.shutdown().await;
 }
 
-/// The first `build()` adopts the restored log as it stands: the view keeps its rows,
-/// nothing is applied twice, nothing is owed, and after new appends it holds what a fresh
-/// rebuild holds.
+/// The first `build()` adopts the restored log as it stands: the view keeps its rows and
+/// nothing is owed. When the new cluster's counter then reaches and passes the ids the
+/// dump carried, still nothing is applied twice: the restamp took the restored events out
+/// of every catch-up's range. Without it they would read as committed above the horizon
+/// and unmarked, and the catch-up would apply them again. After new appends the view holds
+/// what a fresh rebuild holds.
+///
+/// On a server of its own: transaction ids are server-wide, and this test moves the
+/// counter a known distance.
 #[tokio::test]
 async fn after_the_call_the_view_applies_nothing_twice_and_matches_a_rebuild_postgres_test() {
-    let restored = restored_database().await;
-    let pool = &restored.pool;
+    let container = start_postgres_server().await;
+    let pool = pool_on(&container).await;
+    MIGRATOR.run(&pool).await.expect("migrations must succeed");
+
+    // Before the backup: four pings, each applied live; then the backup, writers quiesced.
+    let store = store_with_view(&pool, 1).await;
+    let cqrs = Cqrs::new(store.clone());
+    for (stream, tag) in [
+        (LEDGER, "one"),
+        (LEDGER, "two"),
+        (LEDGER, "three"),
+        (SIDE, "aside"),
+    ] {
+        ping(&pool, &cqrs, stream, tag).await;
+    }
+    drop(cqrs);
+    drop(store);
+    assert_eq!(view_rows(&pool).await, (4, 4));
+    assert!(marks(&pool).await > 0, "the appends left marks");
+
+    // The state a restore into another cluster leaves: the dump's ids a little above the
+    // new counter, close enough for this cluster to reach them.
+    let highest_restored_stamp = shift_stored_transaction_ids(&pool, A_LITTLE_AHEAD).await;
+    reset_after_restore(&pool).await;
 
     // Deploy: the projection adopts the restored log.
-    let store = store_with_view(pool, 1).await;
+    let store = store_with_view(&pool, 1).await;
     assert_eq!(
-        view_rows(pool).await,
+        view_rows(&pool).await,
         (4, 4),
         "adoption applies nothing twice"
     );
@@ -469,19 +546,31 @@ async fn after_the_call_the_view_applies_nothing_twice_and_matches_a_rebuild_pos
         "nothing is owed after the adoption"
     );
 
+    // The cluster hands out the ids the dump carried, and moves past them.
+    burn_transaction_ids_past(&pool, highest_restored_stamp).await;
+    assert_eq!(
+        store.catch_up_projections().await.unwrap(),
+        0,
+        "the restored events are history to the catch-up, not owed, once the counter has \
+         passed the ids they carried before the restamp"
+    );
+    assert_eq!(
+        view_rows(&pool).await,
+        (4, 4),
+        "nothing is applied twice once the counter has passed the dump's ids"
+    );
+
     // New appends are applied live, as before.
     let cqrs = Cqrs::new(store.clone());
-    ping(pool, &cqrs, LEDGER, "four").await;
-    let before_rebuild = view_rows(pool).await;
+    ping(&pool, &cqrs, LEDGER, "four").await;
+    let before_rebuild = view_rows(&pool).await;
     assert_eq!(before_rebuild, (5, 5));
 
     // The view holds what a fresh rebuild holds.
     drop(cqrs);
     drop(store);
-    let _rebuilt = store_with_view(pool, 2).await;
-    assert_eq!(view_rows(pool).await, before_rebuild);
-
-    restored.harness.shutdown().await;
+    let _rebuilt = store_with_view(&pool, 2).await;
+    assert_eq!(view_rows(&pool).await, before_rebuild);
 }
 
 /// The three resets are one transaction: when the last of them fails, the events and the

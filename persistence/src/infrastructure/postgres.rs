@@ -102,22 +102,31 @@ const DEFAULT_STREAM_LOCK_WAIT: Duration = Duration::from_secs(30);
 /// Environment variable overriding the stream-lock wait, in milliseconds.
 const STREAM_LOCK_WAIT_ENV_VAR: &str = "REPLAY_STREAM_LOCK_WAIT_MS";
 
-/// Begin a maintenance transaction: READ COMMITTED, every lock wait bounded by `wait`.
+/// Begin a transaction that reads each statement as of its own start: READ COMMITTED,
+/// whatever the connection's default.
 ///
-/// READ COMMITTED whatever the connection's default: a maintenance operation (a deletion,
-/// a retirement, a restore) takes its locks and then reads and rewrites what they guard,
-/// and each statement must see what committed while the one before it waited — the build
-/// or catch-up a lock wait queued behind, a place or a dead letter written during it.
-/// Under a snapshot isolation level the whole transaction would read as of its first
-/// statement, from before the lock was taken, and leave those rows behind it.
-async fn begin_maintenance(
+/// For a transaction that takes a lock and then reads and rewrites what it guards — a
+/// maintenance operation (a deletion, a retirement, a restore), a catch-up. Each statement
+/// must see what committed while the one before it waited: the build or catch-up a lock
+/// wait queued behind, a place or a dead letter written during it. Under a snapshot
+/// isolation level the whole transaction would read as of its first statement, from
+/// before the lock was taken, and leave those rows behind it.
+async fn begin_read_committed(
     pool: &Pool<Postgres>,
-    wait: Duration,
 ) -> Result<sqlx::Transaction<'static, Postgres>, sqlx::Error> {
     let mut tx = pool.begin().await?;
     sqlx::query("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
         .execute(&mut *tx)
         .await?;
+    Ok(tx)
+}
+
+/// Begin a maintenance transaction: READ COMMITTED, every lock wait bounded by `wait`.
+async fn begin_maintenance(
+    pool: &Pool<Postgres>,
+    wait: Duration,
+) -> Result<sqlx::Transaction<'static, Postgres>, sqlx::Error> {
+    let mut tx = begin_read_committed(pool).await?;
     crate::lock_wait::bound(&mut tx, wait).await?;
     Ok(tx)
 }
@@ -1480,13 +1489,10 @@ impl PostgresEventStore {
         registered: &RegisteredProjection,
         wait: bool,
     ) -> Result<u64, replay::Error> {
-        let mut tx = self.pool.begin().await.map_err(crate::db_error)?;
-
-        // READ COMMITTED whatever the connection's default: the lock must be taken by a
-        // statement that fixes no snapshot the rest of the catch-up reads, so the
-        // registry row and the cut below are read after whoever held the lock committed.
-        sqlx::query("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
-            .execute(&mut *tx)
+        // READ COMMITTED, so the registry row and the cut below are read after whoever
+        // held the lock committed. Not `begin_maintenance`: its lock bound would also
+        // bound the wait for the advisory lock, which is set below for that reason.
+        let mut tx = begin_read_committed(&self.pool)
             .await
             .map_err(crate::db_error)?;
 
