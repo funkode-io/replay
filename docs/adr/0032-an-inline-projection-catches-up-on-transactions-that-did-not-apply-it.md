@@ -245,8 +245,9 @@ exactly once. What a projection must still tolerate, and the docs say so:
   release runs unchanged against it, and its rows read as "no horizon yet".
 - **Transaction ids are cluster-local.** A logical restore into another cluster carries
   commit stamps, horizons and marks the new cluster's counter can fall below or repeat, so
-  a restore resets the stamps to the pre-stamp sentinel and clears horizons and marks (the
-  README gives the statements), and the next catch-up adopts the log.
+  a restore resets the stamps to the pre-stamp sentinel and clears horizons and marks
+  (`PostgresEventStoreBuilder::after_logical_restore()`, #355), and the next catch-up
+  adopts the log.
   A physical restore or promotion keeps the counter. Commit stamps already carry this
   assumption for the policy feed (ADR-0030).
 - The in-memory store is single-process and test-only; it has nothing to catch up.

@@ -1923,19 +1923,32 @@ each projection version exactly once. But:
 
 **After a logical restore** (`pg_dump`/`pg_restore` into another cluster), the restored
 commit stamps, horizons and marks name transaction ids of the old cluster, which the new
-one may not have reached yet, or may hand out again. Before the first append, give every
-restored event the pre-stamp sentinel (`0`, what events written before migration 0018
-carry, ordering before every real id) and make every projection adopt the restored log as
-it stands:
+one may not have reached yet, or may hand out again: a restored stamp ahead of the new
+counter is invisible to the adoption snapshot and would be caught up — applied again — once
+the counter reaches it. Run the migrations, then, before the first append or `build()`,
+call `after_logical_restore()` on the builder, then deploy:
 
-```sql
-UPDATE events SET commit_txid = '0'::xid8 WHERE commit_txid <> '0'::xid8;
-UPDATE projections SET caught_up_below = NULL, caught_up_version = NULL;
-TRUNCATE projection_applied_transactions;
+```rust,ignore
+let report = PostgresEventStore::builder(pool.clone())
+    .after_logical_restore()
+    .await?;
+println!(
+    "restamped {} events, cleared {} projections, dropped {} marks",
+    report.events_restamped, report.projections_cleared, report.applied_marks_dropped
+);
 ```
 
-Without the first statement, a restored stamp ahead of the new counter is invisible to the
-adoption snapshot and would be caught up — applied again — once the counter reaches it.
+In one transaction it gives every restored event the pre-stamp sentinel (`0`, what events
+written before migration 0018 carry, ordering before every real id), clears every
+projection's horizon so the next `build()` or catch-up adopts the restored log as it
+stands, and drops the applied marks. It needs no registered projection, and a second call
+changes nothing and reports zeros. On a schema behind migration 0038 — a dump taken before
+it — the call refuses and tells you to migrate first; it never resets part of the state.
+
+Policies need nothing after a restore: the sweep walks `global_position` above the
+persisted `swept_through`, a Policy's place in a stream is its `stream_seq`, and the
+late-write lookup's state lives in the leader's memory and starts empty. The restamp also
+stops that lookup from re-reading the old cluster's stamps once the counter reaches them.
 
 Adoption applies nothing, so a gap the backup still held is not caught up after the restore.
 Take the backup with writers quiesced and after a `catch_up_projections()` has returned, or
