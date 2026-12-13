@@ -91,10 +91,8 @@ treats as a violation is in `docs/agents/review-standards.md`.
 
 Skills are installed, never vendored. `skills-lock.json` at the root names the ones this
 repo's workflow uses, from `mattpocock/skills` and `funkode-io/skills`; a global install
-of the same skills serves as well. `make install-skills` restores them from the lock, and
-the Copilot coding agent installs them itself in
-`.github/workflows/copilot-setup-steps.yml`. Their per-repo configuration lives in
-`docs/agents/`: `issue-tracker.md` (issues and PRs live on `funkode-io/replay`; the
-`origin` fork has issues disabled, so every `gh` call needs `--repo funkode-io/replay`),
-`triage-labels.md`, `domain.md` (read `context-digest.md` first), `release.md`,
-`review-standards.md` and `copilot-review.md`.
+of the same skills serves as well. `make install-skills` restores them from the lock.
+Their per-repo configuration lives in `docs/agents/`: `issue-tracker.md` (issues and PRs
+live on `funkode-io/replay`; the `origin` fork has issues disabled, so every `gh` call
+needs `--repo funkode-io/replay`), `triage-labels.md`, `domain.md` (read
+`context-digest.md` first), `release.md` and `review-standards.md`.
