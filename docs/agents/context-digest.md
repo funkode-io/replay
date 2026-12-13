@@ -1,6 +1,6 @@
 # Context digest: replay
 
-<!-- built from 50dac9c fingerprint d6c31efb3dc40fee on 2026-12-13; refresh: run the context-digest skill -->
+<!-- built from b153981 fingerprint 8d68682882edd9a9 on 2026-12-13; refresh: run the context-digest skill -->
 
 A map, not a summary: one line per term, decision, section and tunable, each pointing at
 the authoritative text. Read this, then only the sections your ticket touches.

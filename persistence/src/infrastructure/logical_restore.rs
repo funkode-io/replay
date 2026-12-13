@@ -14,7 +14,8 @@ use sqlx::PgConnection;
 /// reset.
 ///
 /// All three are zero when the call found nothing of the old cluster left: a second call,
-/// or a log that was never stamped.
+/// or a log that was never stamped. No field is about Policies: no Policy row names a
+/// transaction of the old cluster, so beyond the restamp they need nothing reset.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct RestoreReport {
     /// Events whose commit stamp was set to the pre-stamp sentinel `0`: every event that

@@ -45,6 +45,19 @@ const SENTINEL: &str = "0";
 /// The stream the Policy has a place in before the restore and is appended to after it.
 const LEDGER: &str = "ledger";
 
+/// The stream appended to once while the Policy runner is down, and never again: after the
+/// restore its one event is past the Policy's cursor, carrying the sentinel, and only the
+/// sweep can find it.
+const SIDE: &str = "side";
+
+/// The stream id `stream` is appended under, as the log and the Policy's places hold it.
+fn stream_urn(stream: &str) -> String {
+    ProbeUrn::new(stream)
+        .expect("a valid NSS")
+        .to_urn()
+        .to_string()
+}
+
 // ── The inline projection ────────────────────────────────────────────────────
 
 /// One row per `Pinged` event handed to `handle`, deliberately not idempotent: an event
@@ -203,7 +216,7 @@ async fn view_rows(pool: &PgPool) -> (i64, i64) {
 /// Leave the database as a restore of an old cluster's dump leaves it: every stored
 /// transaction id shifted far above this server's counter. Stamps, horizons and marks
 /// keep their relative order, as a dump keeps it.
-async fn restore_from_a_cluster_far_ahead(pool: &PgPool) {
+async fn shift_stored_transaction_ids_far_ahead(pool: &PgPool) {
     let shift = FAR_AHEAD.to_string();
     for statement in [
         "UPDATE events SET commit_txid = (commit_txid::text::bigint + $1::bigint)::text::xid8",
@@ -230,16 +243,29 @@ async fn every_stamp_is_far_ahead(pool: &PgPool) -> bool {
         .expect("reading the stamps must succeed")
 }
 
-// ── Tests ────────────────────────────────────────────────────────────────────
+// ── The restored database ────────────────────────────────────────────────────
 
-/// The whole shape: a store with an inline projection and a Policy run before the backup;
-/// the restore lands in a cluster whose counter is far below the dump's ids; the operator
-/// migrates (already done here), calls `after_logical_restore()`, deploys. The projection
-/// adopts the restored log without applying anything twice, and the Policy picks up the
-/// stream it had a place in from that place.
-#[tokio::test]
-async fn after_the_call_the_policy_resumes_from_its_place_and_the_view_applies_nothing_twice_postgres_test(
-) {
+/// A database as the operator finds it right after the call: the harness's Policy runner is
+/// stopped, nothing is deployed yet.
+struct RestoredDatabase {
+    harness: PolicyDaemonHarness,
+    pool: PgPool,
+    /// The positions of the ledger's pings, all echoed before the backup.
+    ledger_pinged: Vec<i64>,
+    /// The position of the side stream's one ping, appended while the Policy runner was
+    /// down: the restored event past the Policy's cursor.
+    side_pinged: i64,
+    /// How many applied marks the appends left before the restore.
+    marks_before: i64,
+    /// What the call reported.
+    report: RestoreReport,
+}
+
+/// The shape every test below starts from: a store with an inline projection and a Policy
+/// run before the backup; one more append while the Policy runner is down; the restore
+/// lands in a cluster whose counter is far below the dump's ids; the operator migrates
+/// (already done here) and calls `after_logical_restore()`.
+async fn restored_database() -> RestoredDatabase {
     let mut harness = PolicyDaemonHarness::start("after_logical_restore", |builder, policy| {
         builder
             .reconcile_every(SAFETY_NET)
@@ -255,65 +281,186 @@ async fn after_the_call_the_policy_resumes_from_its_place_and_the_view_applies_n
     // Before the backup: three pings, each applied live and echoed by the Policy.
     let store = store_with_view(&pool, 1).await;
     let cqrs = Cqrs::new(store.clone());
-    let mut pinged = Vec::new();
+    let mut ledger_pinged = Vec::new();
     for tag in ["one", "two", "three"] {
-        pinged.push(ping(&pool, &cqrs, LEDGER, tag).await);
+        ledger_pinged.push(ping(&pool, &cqrs, LEDGER, tag).await);
     }
     harness
         .observe("the Policy to echo the three pings", || async {
             (harness.dispatches().await.len() == 3).then_some(())
         })
         .await;
+    harness.await_passed(ledger_pinged[2]).await;
     assert_eq!(view_rows(&pool).await, (3, 3));
     assert_eq!(
-        harness.place_in("urn:probe:ledger").await,
+        harness.place_in(&stream_urn(LEDGER)).await,
         Some(3),
         "the Policy has a place at the ledger's head"
     );
 
-    // The backup is taken with writers quiesced, and restored into another cluster.
+    // The Policy runner is down when one more append lands, in a stream it has no place
+    // in; then the backup is taken with writers quiesced.
     harness.stop().await;
+    let side_pinged = ping(&pool, &cqrs, SIDE, "aside").await;
     drop(cqrs);
     drop(store);
+    assert_eq!(
+        view_rows(&pool).await,
+        (4, 4),
+        "the side ping was applied live"
+    );
+    assert_eq!(harness.place_in(&stream_urn(SIDE)).await, None);
     let marks_before = marks(&pool).await;
     assert!(marks_before > 0, "the appends left marks");
-    restore_from_a_cluster_far_ahead(&pool).await;
+
+    // Simulate the state a restore into another cluster leaves: the dump's ids far above
+    // the new counter.
+    shift_stored_transaction_ids_far_ahead(&pool).await;
     assert!(every_stamp_is_far_ahead(&pool).await);
 
-    // Migrate, then the call.
+    // Migrated, then the call.
     let report = PostgresEventStore::builder(pool.clone())
         .after_logical_restore()
         .await
         .expect("the call must succeed on a migrated schema");
-    let events = event_count(&pool).await;
-    assert_eq!(
+
+    RestoredDatabase {
+        harness,
+        pool,
+        ledger_pinged,
+        side_pinged,
+        marks_before,
         report,
+    }
+}
+
+// ── Tests ────────────────────────────────────────────────────────────────────
+
+/// The report counts what was reset, and the columns show it: every event carries the
+/// sentinel, no registry row has a horizon, no mark is left.
+#[tokio::test]
+async fn the_call_restamps_every_event_clears_every_horizon_and_drops_every_mark_postgres_test() {
+    let restored = restored_database().await;
+    let pool = &restored.pool;
+
+    let events = event_count(pool).await;
+    assert_eq!(
+        restored.report,
         RestoreReport {
             events_restamped: events as u64,
             projections_cleared: 1,
-            applied_marks_dropped: marks_before as u64,
+            applied_marks_dropped: restored.marks_before as u64,
         }
     );
     assert!(
-        stamps(&pool).await.iter().all(|stamp| stamp == SENTINEL),
+        stamps(pool).await.iter().all(|stamp| stamp == SENTINEL),
         "every event carries the sentinel"
     );
-    assert_eq!(horizons(&pool).await, vec![(None, None)]);
-    assert_eq!(marks(&pool).await, 0);
+    assert_eq!(horizons(pool).await, vec![(None, None)]);
+    assert_eq!(marks(pool).await, 0);
 
-    // A second call finds nothing to change.
+    restored.harness.shutdown().await;
+}
+
+/// A second call before anything is deployed finds nothing of the old cluster left.
+#[tokio::test]
+async fn a_second_call_before_the_deploy_reports_zeros_and_changes_nothing_postgres_test() {
+    let restored = restored_database().await;
+    let pool = &restored.pool;
+    let stamps_before = stamps(pool).await;
+
     let again = PostgresEventStore::builder(pool.clone())
         .after_logical_restore()
         .await
         .expect("a repeated call must succeed");
-    assert_eq!(again, RestoreReport::default());
 
-    // Then deploy: the projection adopts the restored log as it stands.
+    assert_eq!(again, RestoreReport::default());
+    assert_eq!(stamps(pool).await, stamps_before);
+    assert_eq!(horizons(pool).await, vec![(None, None)]);
+    assert_eq!(marks(pool).await, 0);
+
+    restored.harness.shutdown().await;
+}
+
+/// The case the issue raises: a restored event past the Policy's cursor, in a stream
+/// nothing touches again, is still delivered — the sweep finds it by position, the restamp
+/// does not hide it. The stream the Policy had a place in is picked up from that place.
+#[tokio::test]
+async fn after_the_call_the_policy_resumes_from_its_place_postgres_test() {
+    let mut restored = restored_database().await;
+    let pool = restored.pool.clone();
+    let mut pinged = restored.ledger_pinged.clone();
+    pinged.push(restored.side_pinged);
+
+    // Deploy: the store, then the Policy runner.
     let store = store_with_view(&pool, 1).await;
     let cqrs = Cqrs::new(store.clone());
+    restored.harness.resume();
+
+    // The side ping is delivered with no further append to its stream.
+    restored
+        .harness
+        .await_dispatch_caused_by(restored.side_pinged)
+        .await;
+    restored.harness.await_passed(restored.side_pinged).await;
     assert_eq!(
-        view_rows(&pool).await,
-        (3, 3),
+        restored.harness.place_in(&stream_urn(SIDE)).await,
+        Some(1),
+        "the Policy's place in the side stream is its one event"
+    );
+
+    // New appends to the stream the Policy had a place in.
+    for tag in ["four", "five"] {
+        pinged.push(ping(&pool, &cqrs, LEDGER, tag).await);
+    }
+    restored
+        .harness
+        .observe("the Policy to echo the two new pings", || async {
+            (restored.harness.dispatches().await.len() == 6).then_some(())
+        })
+        .await;
+    let mut caused_by: Vec<i64> = restored
+        .harness
+        .dispatches()
+        .await
+        .iter()
+        .map(|dispatch| dispatch.caused_by_position)
+        .collect();
+    caused_by.sort_unstable();
+    pinged.sort_unstable();
+    assert_eq!(
+        caused_by, pinged,
+        "each ping was received once: the three before the restore stay received, the one \
+         past the cursor is found by the sweep, the two after it are delivered from the \
+         Policy's place"
+    );
+    restored
+        .harness
+        .await_passed(pinged[pinged.len() - 1])
+        .await;
+    assert_eq!(
+        restored.harness.place_in(&stream_urn(LEDGER)).await,
+        Some(5)
+    );
+
+    drop(cqrs);
+    drop(store);
+    restored.harness.shutdown().await;
+}
+
+/// The first `build()` adopts the restored log as it stands: the view keeps its rows,
+/// nothing is applied twice, nothing is owed, and after new appends it holds what a fresh
+/// rebuild holds.
+#[tokio::test]
+async fn after_the_call_the_view_applies_nothing_twice_and_matches_a_rebuild_postgres_test() {
+    let restored = restored_database().await;
+    let pool = &restored.pool;
+
+    // Deploy: the projection adopts the restored log.
+    let store = store_with_view(pool, 1).await;
+    assert_eq!(
+        view_rows(pool).await,
+        (4, 4),
         "adoption applies nothing twice"
     );
     assert_eq!(
@@ -321,40 +468,20 @@ async fn after_the_call_the_policy_resumes_from_its_place_and_the_view_applies_n
         0,
         "nothing is owed after the adoption"
     );
-    harness.resume();
 
-    // New appends to the stream the Policy had a place in.
-    for tag in ["four", "five"] {
-        pinged.push(ping(&pool, &cqrs, LEDGER, tag).await);
-    }
-    harness
-        .observe("the Policy to echo the two new pings", || async {
-            (harness.dispatches().await.len() == 5).then_some(())
-        })
-        .await;
-    let mut caused_by: Vec<i64> = harness
-        .dispatches()
-        .await
-        .iter()
-        .map(|dispatch| dispatch.caused_by_position)
-        .collect();
-    caused_by.sort_unstable();
-    assert_eq!(
-        caused_by, pinged,
-        "each ping was received once: the three before the restore stay received, the two \
-         after it are delivered from the Policy's place"
-    );
-    assert_eq!(harness.place_in("urn:probe:ledger").await, Some(5));
+    // New appends are applied live, as before.
+    let cqrs = Cqrs::new(store.clone());
+    ping(pool, &cqrs, LEDGER, "four").await;
+    let before_rebuild = view_rows(pool).await;
+    assert_eq!(before_rebuild, (5, 5));
 
     // The view holds what a fresh rebuild holds.
-    let before_rebuild = view_rows(&pool).await;
-    assert_eq!(before_rebuild, (5, 5));
     drop(cqrs);
     drop(store);
-    let _rebuilt = store_with_view(&pool, 2).await;
-    assert_eq!(view_rows(&pool).await, before_rebuild);
+    let _rebuilt = store_with_view(pool, 2).await;
+    assert_eq!(view_rows(pool).await, before_rebuild);
 
-    harness.shutdown().await;
+    restored.harness.shutdown().await;
 }
 
 /// The three resets are one transaction: when the last of them fails, the events and the
@@ -426,12 +553,12 @@ async fn a_schema_behind_migration_0038_is_refused_and_left_unchanged_postgres_t
         .expect_err("a schema behind 0038 must be refused");
     assert_eq!(
         refused.kind(),
-        replay::ErrorKind::Unavailable,
-        "{refused:?}"
+        replay::ErrorKind::InvalidInput,
+        "a schema to migrate is misuse, not something to retry: {refused:?}"
     );
     assert!(
-        refused.to_string().contains("migration"),
-        "the error tells the operator to run the migrations first: {refused}"
+        refused.to_string().contains("migration 0038"),
+        "the error names the migration to run first: {refused}"
     );
     assert_eq!(
         stamps(&pool).await,

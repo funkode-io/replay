@@ -1941,14 +1941,21 @@ println!(
 In one transaction it gives every restored event the pre-stamp sentinel (`0`, what events
 written before migration 0018 carry, ordering before every real id), clears every
 projection's horizon so the next `build()` or catch-up adopts the restored log as it
-stands, and drops the applied marks. It needs no registered projection, and a second call
-changes nothing and reports zeros. On a schema behind migration 0038 — a dump taken before
-it — the call refuses and tells you to migrate first; it never resets part of the state.
+stands, and drops the applied marks. It needs no registered projection. A second call
+before the first `build()` or append changes nothing and reports zeros; never call it on a
+store that has been live since the restore: the statements cannot tell the old cluster's
+ids from the new one's, so the live stamps and horizons would be reset too, and an event a
+catch-up still owed would be adopted without being applied. On a schema behind migration
+0038 — a dump taken before it — the call refuses and tells you to migrate first; it never
+resets part of the state.
 
-Policies need nothing after a restore: the sweep walks `global_position` above the
-persisted `swept_through`, a Policy's place in a stream is its `stream_seq`, and the
-late-write lookup's state lives in the leader's memory and starts empty. The restamp also
-stops that lookup from re-reading the old cluster's stamps once the counter reaches them.
+Policies need nothing beyond this call: the sweep walks `global_position` above the
+persisted `policy_cursors.discovered_through`, a Policy's place in a stream is its
+`stream_seq`, and the late-write lookup's state lives in the leader's memory and starts
+empty. The restamp itself is required for the bulk lane: a bulk append queues Policy work
+for the events that carry its own commit stamp, so a restored stamp the new counter hands
+out again would queue the old cluster's events for every bulk Policy. It also stops the
+late-write lookup from re-reading the old cluster's stamps once the counter reaches them.
 
 Adoption applies nothing, so a gap the backup still held is not caught up after the restore.
 Take the backup with writers quiesced and after a `catch_up_projections()` has returned, or

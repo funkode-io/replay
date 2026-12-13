@@ -102,6 +102,26 @@ const DEFAULT_STREAM_LOCK_WAIT: Duration = Duration::from_secs(30);
 /// Environment variable overriding the stream-lock wait, in milliseconds.
 const STREAM_LOCK_WAIT_ENV_VAR: &str = "REPLAY_STREAM_LOCK_WAIT_MS";
 
+/// Begin a maintenance transaction: READ COMMITTED, every lock wait bounded by `wait`.
+///
+/// READ COMMITTED whatever the connection's default: a maintenance operation (a deletion,
+/// a retirement, a restore) takes its locks and then reads and rewrites what they guard,
+/// and each statement must see what committed while the one before it waited — the build
+/// or catch-up a lock wait queued behind, a place or a dead letter written during it.
+/// Under a snapshot isolation level the whole transaction would read as of its first
+/// statement, from before the lock was taken, and leave those rows behind it.
+async fn begin_maintenance(
+    pool: &Pool<Postgres>,
+    wait: Duration,
+) -> Result<sqlx::Transaction<'static, Postgres>, sqlx::Error> {
+    let mut tx = pool.begin().await?;
+    sqlx::query("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
+        .execute(&mut *tx)
+        .await?;
+    crate::lock_wait::bound(&mut tx, wait).await?;
+    Ok(tx)
+}
+
 /// Resolve how long this library's transactions wait for a stream row.
 ///
 /// Precedence: per-store override → `REPLAY_STREAM_LOCK_WAIT_MS` → 30s.
@@ -737,14 +757,19 @@ impl PostgresEventStoreBuilder {
     /// events written before migration 0018 carry, ordering before every real id), clears
     /// `caught_up_below` and `caught_up_version` on every registry row, and deletes every
     /// applied mark. The next `build()` or catch-up adopts the restored log as it stands.
-    /// The [`RestoreReport`] says how many of each it changed; a second call finds nothing
-    /// and reports zeros, never an error.
+    /// The [`RestoreReport`] says how many of each it changed. A second call before the
+    /// first `build()` or append finds nothing and reports zeros, never an error. Never
+    /// call it on a store that has been live since the restore: the statements cannot tell
+    /// the old cluster's ids from the new one's, so the live stamps and horizons would be
+    /// reset too, and an event a catch-up still owed would be adopted without being
+    /// applied.
     ///
-    /// Policies need nothing after a restore: the sweep walks `global_position` above the
-    /// persisted `swept_through`, a Policy's place in a stream is its `stream_seq`, and the
-    /// late-write lookup's state lives in the leader's memory and starts empty. The restamp
-    /// still spares that lookup from re-reading the old cluster's stamps once the counter
-    /// reaches them.
+    /// Policies need nothing beyond this call: no Policy row names a transaction of the old
+    /// cluster (why is in the README, under
+    /// [Rolling deploys](https://github.com/funkode-io/replay/blob/main/README.md#rolling-deploys-catching-up-on-appends-that-did-not-apply-it)).
+    /// The restamp itself is required for the bulk lane: a bulk append finds its own events
+    /// by commit stamp, so a restored stamp the new counter hands out again would queue the
+    /// old cluster's events for every bulk Policy.
     ///
     /// Adoption applies nothing, so a gap the backup still held is not caught up: take the
     /// backup with writers quiesced after a [`catch_up_projections`](PostgresEventStore::catch_up_projections)
@@ -759,9 +784,11 @@ impl PostgresEventStoreBuilder {
     /// out is [`Unavailable`](replay::ErrorKind::Unavailable), with nothing changed.
     ///
     /// Requires migration 0038. On a schema without it — a dump taken before that
-    /// migration, restored and not yet migrated — the call fails, telling the operator to
-    /// run the migrations first and call again, and changes nothing: it does not reset
-    /// what it can and skip the rest, since `build()` needs the migration anyway.
+    /// migration, restored and not yet migrated — the call fails with
+    /// [`InvalidInput`](replay::ErrorKind::InvalidInput), telling the operator to run the
+    /// migrations first and call again, and changes nothing: it does not reset what it can
+    /// and skip the rest, since `build()` needs the migration anyway. A retry does not
+    /// help, which is what sets it apart from the lock wait above.
     ///
     /// Three set-based statements, each reporting its row count; no row is read into the
     /// process. The restamp rewrites every event row once, which is the cost the operator
@@ -770,15 +797,7 @@ impl PostgresEventStoreBuilder {
         const OPERATION: &str = "after_logical_restore";
         let failed = |error: sqlx::Error| crate::db_error(error).with_operation(OPERATION);
 
-        let mut tx = self.pool.begin().await.map_err(failed)?;
-        // READ COMMITTED whatever the connection's default: the rows are rewritten after
-        // whoever held a projection's lock committed, so a build or a catch-up the call
-        // waited for leaves nothing behind it.
-        sqlx::query("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
-            .execute(&mut *tx)
-            .await
-            .map_err(failed)?;
-        crate::lock_wait::bound(&mut tx, resolve_stream_lock_wait(self.stream_lock_wait))
+        let mut tx = begin_maintenance(&self.pool, resolve_stream_lock_wait(self.stream_lock_wait))
             .await
             .map_err(failed)?;
 
@@ -786,8 +805,7 @@ impl PostgresEventStoreBuilder {
             .await
             .map_err(failed)?
         {
-            return Err(replay::Error::permanent(
-                replay::ErrorKind::Unavailable,
+            return Err(replay::Error::invalid_input(
                 "the schema is behind migration 0038, which adds the catch-up horizon and \
                  the applied marks: run the migrations first, then call \
                  after_logical_restore() again",
@@ -1323,16 +1341,7 @@ impl PostgresEventStore {
         let lock_failed =
             |error| stream_lock_error(error, &named, self.stream_lock_wait, OPERATION);
 
-        let mut tx = self.pool.begin().await.map_err(crate::db_error)?;
-
-        // READ COMMITTED whatever the connection's default: each statement below must read
-        // what committed while the one before it waited, or a place or a dead letter written
-        // during a wait would survive the deletion.
-        sqlx::query("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
-            .execute(&mut *tx)
-            .await
-            .map_err(failed)?;
-        crate::lock_wait::bound(&mut tx, self.stream_lock_wait)
+        let mut tx = begin_maintenance(&self.pool, self.stream_lock_wait)
             .await
             .map_err(failed)?;
 
@@ -1436,16 +1445,7 @@ impl PostgresEventStore {
                 .with_context("projection", name.to_string())
         };
 
-        let mut tx = self.pool.begin().await.map_err(crate::db_error)?;
-
-        // READ COMMITTED whatever the connection's default: the row and the marks are read
-        // after whoever held the projection's lock committed, so a build or a catch-up the
-        // retirement waited for leaves nothing behind it.
-        sqlx::query("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
-            .execute(&mut *tx)
-            .await
-            .map_err(failed)?;
-        crate::lock_wait::bound(&mut tx, self.stream_lock_wait)
+        let mut tx = begin_maintenance(&self.pool, self.stream_lock_wait)
             .await
             .map_err(failed)?;
         retirement::lock(&mut tx, name).await.map_err(|error| {
