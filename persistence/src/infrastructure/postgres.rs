@@ -17,6 +17,7 @@ use uuid::Uuid;
 
 use super::advisory_keys::COMMIT_GATE_LOCK_CLASS;
 use super::build_plan::{BuildPlan, OwedEvents, PlannedAction, PlannedProjection};
+use super::logical_restore::{self as restore, RestoreReport};
 use super::projection_catch_up::{self as catch_up, Cut, ErasedPostgresProjection, Scope};
 use super::projection_retirement::{self as retirement, RetiredProjection};
 use super::stream_deletion::{self as deletion, DeletedStreams};
@@ -719,6 +720,96 @@ impl PostgresEventStoreBuilder {
         tx.commit().await.map_err(crate::db_error)?;
 
         Ok(BuildPlan::new(planned))
+    }
+
+    /// Reset what a logical restore carried over from another cluster: once, after
+    /// `pg_restore`, after the migrations have run and before the first append or
+    /// [`build`](Self::build).
+    ///
+    /// Transaction ids are cluster-local, and a `pg_dump`/`pg_restore` carries three things
+    /// that name the old cluster's: every event's commit stamp, every inline projection's
+    /// catch-up horizon and the applied marks above it. The new cluster's counter may not
+    /// have reached them yet, or may hand them out again; a restored stamp ahead of the
+    /// counter is invisible to the adoption snapshot and would be caught up — applied again
+    /// — once the counter reaches it
+    /// ([ADR-0032](https://github.com/funkode-io/replay/blob/main/docs/adr/0032-an-inline-projection-catches-up-on-transactions-that-did-not-apply-it.md)).
+    /// So, in one transaction, this gives every event the pre-stamp sentinel (`0`, what
+    /// events written before migration 0018 carry, ordering before every real id), clears
+    /// `caught_up_below` and `caught_up_version` on every registry row, and deletes every
+    /// applied mark. The next `build()` or catch-up adopts the restored log as it stands.
+    /// The [`RestoreReport`] says how many of each it changed; a second call finds nothing
+    /// and reports zeros, never an error.
+    ///
+    /// Policies need nothing after a restore: the sweep walks `global_position` above the
+    /// persisted `swept_through`, a Policy's place in a stream is its `stream_seq`, and the
+    /// late-write lookup's state lives in the leader's memory and starts empty. The restamp
+    /// still spares that lookup from re-reading the old cluster's stamps once the counter
+    /// reaches them.
+    ///
+    /// Adoption applies nothing, so a gap the backup still held is not caught up: take the
+    /// backup with writers quiesced after a [`catch_up_projections`](PostgresEventStore::catch_up_projections)
+    /// has returned, or bump each projection's version after the restore so `build()`
+    /// rebuilds it. A physical restore or a replica promotion keeps the counter and needs
+    /// nothing.
+    ///
+    /// Needs no registered projection: the registry is reset by its rows, whatever the
+    /// code registers. It takes the registry lock and every registered projection's lock,
+    /// so a `build()` or a catch-up that is running queues it rather than racing it; the
+    /// wait is bounded by [`stream_lock_wait`](Self::stream_lock_wait) and a wait that runs
+    /// out is [`Unavailable`](replay::ErrorKind::Unavailable), with nothing changed.
+    ///
+    /// Requires migration 0038. On a schema without it — a dump taken before that
+    /// migration, restored and not yet migrated — the call fails, telling the operator to
+    /// run the migrations first and call again, and changes nothing: it does not reset
+    /// what it can and skip the rest, since `build()` needs the migration anyway.
+    ///
+    /// Three set-based statements, each reporting its row count; no row is read into the
+    /// process. The restamp rewrites every event row once, which is the cost the operator
+    /// pays for the restore.
+    pub async fn after_logical_restore(&self) -> Result<RestoreReport, replay::Error> {
+        const OPERATION: &str = "after_logical_restore";
+        let failed = |error: sqlx::Error| crate::db_error(error).with_operation(OPERATION);
+
+        let mut tx = self.pool.begin().await.map_err(failed)?;
+        // READ COMMITTED whatever the connection's default: the rows are rewritten after
+        // whoever held a projection's lock committed, so a build or a catch-up the call
+        // waited for leaves nothing behind it.
+        sqlx::query("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
+            .execute(&mut *tx)
+            .await
+            .map_err(failed)?;
+        crate::lock_wait::bound(&mut tx, resolve_stream_lock_wait(self.stream_lock_wait))
+            .await
+            .map_err(failed)?;
+
+        if !restore::schema_has_catch_up(&mut tx)
+            .await
+            .map_err(failed)?
+        {
+            return Err(replay::Error::permanent(
+                replay::ErrorKind::Unavailable,
+                "the schema is behind migration 0038, which adds the catch-up horizon and \
+                 the applied marks: run the migrations first, then call \
+                 after_logical_restore() again",
+            )
+            .with_operation(OPERATION)
+            .with_context("migration", "0038"));
+        }
+
+        // The registry exclusively, then every projection in it: the order a build and a
+        // deletion take them in, so the call queues behind either rather than deadlocking.
+        catch_up::lock_every_registered(&mut tx).await?;
+
+        let events_restamped = restore::restamp_events(&mut tx).await.map_err(failed)?;
+        let projections_cleared = restore::clear_horizons(&mut tx).await.map_err(failed)?;
+        let applied_marks_dropped = restore::drop_marks(&mut tx).await.map_err(failed)?;
+        tx.commit().await.map_err(failed)?;
+
+        Ok(RestoreReport {
+            events_restamped,
+            projections_cleared,
+            applied_marks_dropped,
+        })
     }
 
     /// Run setup for the registered projections and freeze the store.

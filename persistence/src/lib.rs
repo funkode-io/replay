@@ -26,7 +26,8 @@ pub use error::{concurrency_error, db_error, deser_error, ser_error};
 pub use filters::StreamFilter;
 pub use infrastructure::{
     BuildPlan, DeletedStreams, InMemoryEventStore, OwedEvents, PlannedAction, PlannedProjection,
-    PostgresEventStore, PostgresEventStoreBuilder, PostgresInlineProjection, RetiredProjection,
+    PostgresEventStore, PostgresEventStoreBuilder, PostgresInlineProjection, RestoreReport,
+    RetiredProjection,
 };
 pub use inline_projection::InlineProjection;
 pub use persisted_event::PersistedEvent;
