@@ -26,6 +26,7 @@ use serde_json::{Map, Value};
 use sqlx::{Pool, Postgres, QueryBuilder, Row};
 use tokio::sync::{broadcast, watch};
 use tokio::task::JoinHandle;
+use urn::Urn;
 
 use replay::{Aggregate, Dispatch, Metadata, ObservedEvent, Policy};
 
@@ -61,11 +62,8 @@ trait AggregateExecutor: Send + Sync {
     ) -> BoxFuture<'a, Result<(), replay::Error>>;
 
     /// Open a session that executes commands against one instance of this aggregate,
-    /// loading it once: the bulk lane's grouped dispatch (ADR-0034).
-    fn session<'a>(
-        &'a self,
-        cqrs: &'a Cqrs<PostgresEventStore>,
-    ) -> Box<dyn bulk_lane::TargetSession + 'a>;
+    /// loading it once for a reaction or a bulk batch (ADR-0034).
+    fn session<'a>(&'a self, cqrs: &'a Cqrs<PostgresEventStore>) -> Box<dyn TargetSession + 'a>;
 }
 
 struct TypedExecutor<A: Aggregate> {
@@ -100,17 +98,93 @@ where
         })
     }
 
-    fn session<'a>(
-        &'a self,
-        cqrs: &'a Cqrs<PostgresEventStore>,
-    ) -> Box<dyn bulk_lane::TargetSession + 'a> {
-        Box::new(bulk_lane::TypedSession::<A> {
+    fn session<'a>(&'a self, cqrs: &'a Cqrs<PostgresEventStore>) -> Box<dyn TargetSession + 'a> {
+        Box::new(TypedSession::<A> {
             cqrs,
             services: &self.services,
             loaded: None,
         })
     }
 }
+
+/// Commands executed one after another against one aggregate instance, which is loaded
+/// once and kept between them.
+///
+/// [`AggregateExecutor::session`] opens one per target stream for an online reaction
+/// or bulk batch.
+trait TargetSession: Send {
+    fn execute<'s>(
+        &'s mut self,
+        dispatch: Dispatch,
+        metadata: Metadata,
+    ) -> BoxFuture<'s, Result<(), replay::Error>>;
+}
+
+/// The [`TargetSession`] of aggregate `A`.
+struct TypedSession<'a, A: Aggregate> {
+    cqrs: &'a Cqrs<PostgresEventStore>,
+    services: &'a A::Services,
+    /// The aggregate as the last command that committed left it, with its stream
+    /// version. Taken out while a command runs and put back only when it commits: a
+    /// command that fails, or whose future is dropped on a timeout, may have folded in
+    /// events whose append rolled back, so the next command loads the aggregate afresh.
+    loaded: Option<crate::cqrs::Loaded<A>>,
+}
+
+impl<A> TargetSession for TypedSession<'_, A>
+where
+    A: Aggregate + 'static,
+    A::Error: Into<replay::Error>,
+    A::StreamId: 'static,
+    A::Command: 'static,
+    A::Services: Send + Sync + 'static,
+{
+    fn execute<'s>(
+        &'s mut self,
+        dispatch: Dispatch,
+        metadata: Metadata,
+    ) -> BoxFuture<'s, Result<(), replay::Error>> {
+        Box::pin(async move {
+            let expected_version = dispatch.expected_version();
+            let (id, command) = dispatch.into_parts::<A>().map_err(|_| {
+                replay::Error::internal("policy dispatch payload type mismatch")
+                    .with_operation("policy_bulk_execute")
+            })?;
+
+            // A command that names the version it expects is decided as `execute` decides
+            // it — on the stream at that version — so it is never served from the cache,
+            // and the cached instance is dropped: this command may move the stream.
+            if expected_version.is_some() {
+                self.loaded = None;
+                self.cqrs
+                    .execute::<A>(&id, metadata, command, self.services, expected_version)
+                    .await
+                    .map_err(Into::into)?;
+                return Ok(());
+            }
+
+            self.cqrs
+                .execute_cached(
+                    &mut self.loaded,
+                    &id,
+                    metadata,
+                    command,
+                    self.services,
+                    expected_version,
+                )
+                .await
+                .map_err(Into::into)?;
+            Ok(())
+        })
+    }
+}
+
+/// Limit the number of loaded aggregates held by one online reaction attempt, regardless
+/// of how many different streams it dispatches to. Eviction starts with the least
+/// recently used session.
+const MAX_REACTION_SESSIONS: usize = 16;
+
+type ReactionSessions<'a> = VecDeque<((TypeId, Urn), Box<dyn TargetSession + 'a>)>;
 
 /// Postgres NOTIFY channel used to wake waiting policy tasks after an append.
 /// Policy tasks LISTEN on this channel; `PostgresEventStore::store_events`
@@ -1172,7 +1246,7 @@ impl PolicyRunner {
                 let identity = DispatchIdentity::of(ordinal, &dispatch);
                 concluded.dispatching(identity.clone());
                 let outcome = match delivery
-                    .execute_dispatch_within(global_position, &raw, dispatch)
+                    .execute_dispatch_within(global_position, &raw, dispatch, None)
                     .await
                 {
                     Ok(()) => None,
@@ -3949,6 +4023,8 @@ impl Delivery<'_> {
         loop {
             pending.begin(attempt);
             let dispatches = policy.react_erased(raw);
+            let share_loads = dispatches.len() > 1;
+            let mut sessions = ReactionSessions::new();
             let mut executed = 0usize;
             let mut need_retry = false;
             let mut busy = None;
@@ -3961,7 +4037,12 @@ impl Delivery<'_> {
             for (ordinal, dispatch) in dispatches.into_iter().enumerate() {
                 let identity = DispatchIdentity::of(ordinal, &dispatch);
                 pending.dispatching(identity.clone());
-                let running = self.execute_dispatch_within(global_position, raw, dispatch);
+                let running = self.execute_dispatch_within(
+                    global_position,
+                    raw,
+                    dispatch,
+                    share_loads.then_some(&mut sessions),
+                );
                 // Inside a hold, a dispatch is raced against the worker standing down
                 // as the backoff is: a stand-down that waited for the dispatch could
                 // still advance the event, or park it, for a worker no longer leading.
@@ -4045,6 +4126,8 @@ impl Delivery<'_> {
                     }
                 }
             }
+
+            drop(sessions);
 
             if let Some((identity, failure)) = busy {
                 // Whatever this attempt buffered is dropped with it when the next one
@@ -4199,17 +4282,74 @@ impl Delivery<'_> {
         Ok(())
     }
 
+    async fn execute_dispatch<'a>(
+        &'a self,
+        global_position: i64,
+        raw: &PersistedEvent<Value>,
+        dispatch: Dispatch,
+        sessions: Option<&mut ReactionSessions<'a>>,
+    ) -> Result<(), replay::Error> {
+        let policy_name = self.policy_name;
+        let executor = self.executors.get(&dispatch.target()).ok_or_else(|| {
+            replay::Error::invalid_input(
+                "no services registered for the aggregate targeted by a policy dispatch",
+            )
+            .with_operation("policy_drain")
+            .with_context("policy", policy_name)
+            .with_context("aggregate", dispatch.aggregate_name())
+        })?;
+
+        let metadata = merge_dispatch_metadata(
+            causation_metadata(policy_name, global_position, raw),
+            dispatch.metadata().cloned(),
+        )
+        .map_err(|err| {
+            err.with_operation("policy_drain")
+                .with_context("policy", policy_name)
+                .with_context("aggregate", dispatch.aggregate_name())
+        });
+
+        let Some(sessions) = sessions else {
+            return executor.execute(self.cqrs, dispatch, metadata?).await;
+        };
+
+        let key = (dispatch.target(), dispatch.target_stream_id().clone());
+        // Own the session while the dispatch runs. Failure or timeout (including in
+        // an after hook) drops it before another dispatch can use it.
+        let previous = sessions.iter().position(|(target, _)| target == &key);
+        let session = previous.and_then(|index| sessions.remove(index));
+        let metadata = metadata?;
+        if dispatch.expected_version().is_some() {
+            drop(session);
+            return executor.execute(self.cqrs, dispatch, metadata).await;
+        }
+
+        let mut session = match session {
+            Some((_, session)) => session,
+            None => {
+                if sessions.len() == MAX_REACTION_SESSIONS {
+                    sessions.pop_front();
+                }
+                executor.session(self.cqrs)
+            }
+        };
+        session.execute(dispatch, metadata).await?;
+        sessions.push_back((key, session));
+        Ok(())
+    }
+
     /// Execute one dispatch, bounded in time.
     ///
     /// Execute one dispatch, abandoning it after [`Self::dispatch_timeout`].
     ///
     /// Cancelling the future is all a timeout can do: work the reaction moved
     /// onto another task keeps running, unobserved (ADR-0018).
-    async fn execute_dispatch_within(
-        &self,
+    async fn execute_dispatch_within<'a>(
+        &'a self,
         global_position: i64,
         raw: &PersistedEvent<Value>,
         dispatch: Dispatch,
+        sessions: Option<&mut ReactionSessions<'a>>,
     ) -> Result<(), DispatchFailure> {
         let policy_name = self.policy_name;
         let limit = self.dispatch_timeout;
@@ -4220,14 +4360,7 @@ impl Delivery<'_> {
 
         match tokio::time::timeout(
             limit,
-            execute_dispatch(
-                self.cqrs,
-                self.executors,
-                policy_name,
-                global_position,
-                raw,
-                dispatch,
-            ),
+            self.execute_dispatch(global_position, raw, dispatch, sessions),
         )
         .await
         {
@@ -5674,39 +5807,6 @@ async fn checkpoint_places(
     }
 
     Ok(kept)
-}
-
-async fn execute_dispatch(
-    cqrs: &Cqrs<PostgresEventStore>,
-    executors: &HashMap<TypeId, Arc<dyn AggregateExecutor>>,
-    policy_name: &str,
-    global_position: i64,
-    raw: &PersistedEvent<Value>,
-    dispatch: Dispatch,
-) -> Result<(), replay::Error> {
-    let executor = executors.get(&dispatch.target()).ok_or_else(|| {
-        replay::Error::invalid_input(
-            "no services registered for the aggregate targeted by a policy dispatch",
-        )
-        .with_operation("policy_drain")
-        .with_context("policy", policy_name)
-        .with_context("aggregate", dispatch.aggregate_name())
-    })?;
-
-    let aggregate_name = dispatch.aggregate_name();
-    let dispatch_metadata = dispatch.metadata().cloned();
-
-    let metadata = merge_dispatch_metadata(
-        causation_metadata(policy_name, global_position, raw),
-        dispatch_metadata,
-    )
-    .map_err(|err| {
-        err.with_operation("policy_drain")
-            .with_context("policy", policy_name)
-            .with_context("aggregate", aggregate_name)
-    })?;
-
-    executor.execute(cqrs, dispatch, metadata).await
 }
 
 /// Where a Policy is: a place per stream, and how far discovery has swept the log.

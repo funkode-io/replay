@@ -18,19 +18,18 @@ use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use futures::future::BoxFuture;
 use futures::FutureExt;
 use serde_json::Value;
 use sqlx::{Pool, Postgres, QueryBuilder, Row};
 use tokio::sync::{broadcast, watch};
 
-use replay::{Aggregate, Dispatch, Metadata};
+use replay::Dispatch;
 
 use super::{
     causation_metadata, event_causation_depth, merge_dispatch_metadata, panic_message,
     parked_nothing, resolve_checkpoint_batch_size, resolve_dispatch_timeout, resolve_max_depth,
     resolve_read_batch_size, write_dead_letter, AggregateExecutor, DeadLetterWrite,
-    DispatchFailure, DispatchIdentity, Parking, StandDown, Stop, TrackedStreams,
+    DispatchFailure, DispatchIdentity, Parking, StandDown, Stop, TargetSession, TrackedStreams,
     MAX_DISPATCH_RETRIES, PANIC_ERROR_KIND,
 };
 use crate::policy::RegisteredPolicy;
@@ -81,80 +80,6 @@ pub(super) async fn register(
     .await
     .map_err(crate::db_error)?;
     Ok(())
-}
-
-// ── Grouped execution: one load per target stream ────────────────────────────
-
-/// Commands executed one after another against one aggregate instance, which is loaded
-/// once and kept between them.
-///
-/// Opened per target stream per batch by [`AggregateExecutor::session`], which erases
-/// the aggregate the way [`AggregateExecutor::execute`] does.
-pub(super) trait TargetSession: Send {
-    fn execute<'s>(
-        &'s mut self,
-        dispatch: Dispatch,
-        metadata: Metadata,
-    ) -> BoxFuture<'s, Result<(), replay::Error>>;
-}
-
-/// The [`TargetSession`] of aggregate `A`.
-pub(super) struct TypedSession<'a, A: Aggregate> {
-    pub(super) cqrs: &'a Cqrs<PostgresEventStore>,
-    pub(super) services: &'a A::Services,
-    /// The aggregate as the last command that committed left it, with its stream
-    /// version. Taken out while a command runs and put back only when it commits: a
-    /// command that fails, or whose future is dropped on a timeout, may have folded in
-    /// events whose append rolled back, so the next command loads the aggregate afresh.
-    pub(super) loaded: Option<crate::cqrs::Loaded<A>>,
-}
-
-impl<A> TargetSession for TypedSession<'_, A>
-where
-    A: Aggregate + 'static,
-    A::Error: Into<replay::Error>,
-    A::StreamId: 'static,
-    A::Command: 'static,
-    A::Services: Send + Sync + 'static,
-{
-    fn execute<'s>(
-        &'s mut self,
-        dispatch: Dispatch,
-        metadata: Metadata,
-    ) -> BoxFuture<'s, Result<(), replay::Error>> {
-        Box::pin(async move {
-            let expected_version = dispatch.expected_version();
-            let (id, command) = dispatch.into_parts::<A>().map_err(|_| {
-                replay::Error::internal("policy dispatch payload type mismatch")
-                    .with_operation("policy_bulk_execute")
-            })?;
-
-            // A command that names the version it expects is decided as `execute` decides
-            // it — on the stream at that version — so it is never served from the cache,
-            // and the cached instance is dropped: this command may move the stream.
-            if expected_version.is_some() {
-                self.loaded = None;
-                self.cqrs
-                    .execute::<A>(&id, metadata, command, self.services, expected_version)
-                    .await
-                    .map_err(Into::into)?;
-                return Ok(());
-            }
-
-            self.cqrs
-                .execute_cached(
-                    &mut self.loaded,
-                    &id,
-                    metadata,
-                    command,
-                    self.services,
-                    expected_version,
-                )
-                .await
-                .map_err(Into::into)?;
-            Ok(())
-        })
-    }
 }
 
 // ── One batch ────────────────────────────────────────────────────────────────

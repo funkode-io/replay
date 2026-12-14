@@ -567,13 +567,67 @@ async fn commands_aimed_at_one_target_load_it_once_per_batch_postgres_test() {
     harness.shutdown().await;
 }
 
-/// Writes `outside` into the tally just before the second Tally command a Policy
-/// dispatches runs — between two commands of one target group, so the instance the group
-/// loaded is stale when the second one runs.
+/// An online policy issues two unconditional counts, then a count that needs an open tally.
+fn count_three_times(event: &ObservedEvent<ProbeEvent>) -> Vec<Dispatch> {
+    if !matches!(event.data, ProbeEvent::Pinged { .. }) {
+        return vec![];
+    }
+    let id = TallyUrn::new("online").unwrap();
+    vec![
+        Dispatch::to::<Tally>(
+            id.clone(),
+            TallyCommand::Count {
+                tag: "first".into(),
+            },
+        ),
+        Dispatch::to::<Tally>(
+            id.clone(),
+            TallyCommand::Count {
+                tag: "second".into(),
+            },
+        ),
+        Dispatch::to::<Tally>(
+            id,
+            TallyCommand::CountIfOpen {
+                tag: "third".into(),
+            },
+        ),
+    ]
+}
+
+#[tokio::test]
+async fn online_reaction_loads_its_target_once_postgres_test() {
+    let _counting = count_tally_loads().await;
+    let harness = PolicyDaemonHarness::start("online_shared_load", |builder, policy| {
+        builder
+            .register_services::<Tally>(())
+            .register_policy_fn::<ProbeEvent, _>(
+                policy,
+                PolicySettings::new().starting_at(StartAt::Beginning),
+                count_three_times,
+            )
+    })
+    .await;
+    let id = TallyUrn::new("online").unwrap();
+    write_tally_event(harness.pool(), id.to_urn().as_ref(), &TallyEvent::Opened).await;
+    let trigger = harness.ping("trigger", "count").await;
+    harness.await_passed(trigger.global_position).await;
+
+    assert_eq!(
+        counted(&harness, "online").await,
+        ["opened", "first", "second", "third"]
+    );
+    assert_eq!(TALLY_LOADS.load(Ordering::SeqCst), 1);
+    harness.shutdown().await;
+}
+
+/// Writes to the tally before a selected policy dispatch runs, making the previously
+/// loaded instance stale.
 #[derive(Clone)]
 struct WriteBetweenCommands {
     pool: Arc<OnceLock<PgPool>>,
     tally_commands: Arc<AtomicUsize>,
+    before_dispatch: usize,
     outside: TallyEvent,
     /// Delete the stream first, so `outside` recreates it.
     recreate: bool,
@@ -584,6 +638,7 @@ impl WriteBetweenCommands {
         Self {
             pool: Arc::default(),
             tally_commands: Arc::default(),
+            before_dispatch: 2,
             outside,
             recreate: false,
         }
@@ -603,7 +658,7 @@ impl CommandMiddleware for WriteBetweenCommands {
             if context.stream_type() != "Tally" || context.causation().is_none() {
                 return Next::Continue;
             }
-            if self.tally_commands.fetch_add(1, Ordering::SeqCst) + 1 == 2 {
+            if self.tally_commands.fetch_add(1, Ordering::SeqCst) + 1 == self.before_dispatch {
                 let pool = self.pool.get().expect("the pool is set before any import");
                 let event = &self.outside;
                 if self.recreate {
@@ -632,6 +687,41 @@ impl CommandMiddleware for WriteBetweenCommands {
             Next::Continue
         })
     }
+}
+
+#[tokio::test]
+async fn online_reaction_reloads_after_an_outside_write_postgres_test() {
+    let _counting = count_tally_loads().await;
+    let middleware = WriteBetweenCommands {
+        before_dispatch: 3,
+        ..WriteBetweenCommands::writing(TallyEvent::Opened)
+    };
+    let pool = Arc::clone(&middleware.pool);
+    let harness = PolicyDaemonHarness::start_with_middleware(
+        "online_stale_load",
+        middleware,
+        |builder, policy| {
+            builder
+                .register_services::<Tally>(())
+                .register_policy_fn::<ProbeEvent, _>(
+                    policy,
+                    PolicySettings::new().starting_at(StartAt::Beginning),
+                    count_three_times,
+                )
+        },
+    )
+    .await;
+    pool.set(harness.pool().clone())
+        .expect("the pool is set once");
+    let trigger = harness.ping("trigger", "count").await;
+    harness.await_passed(trigger.global_position).await;
+
+    assert_eq!(
+        counted(&harness, "online").await,
+        ["first", "second", "opened", "third"]
+    );
+    assert_eq!(TALLY_LOADS.load(Ordering::SeqCst), 2);
+    harness.shutdown().await;
 }
 
 /// A write by anybody else between two grouped commands of one target is not decided
