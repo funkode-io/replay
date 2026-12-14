@@ -15,10 +15,13 @@ use tokio::sync::Mutex;
 use urn::Urn;
 use uuid::Uuid;
 
+use super::advisory_keys::COMMIT_GATE_LOCK_CLASS;
+use super::build_plan::{BuildPlan, OwedEvents, PlannedAction, PlannedProjection};
 use super::projection_catch_up::{self as catch_up, Cut, ErasedPostgresProjection, Scope};
+use super::projection_retirement::{self as retirement, RetiredProjection};
 use super::stream_deletion::{self as deletion, DeletedStreams};
 use crate::inline_projection::InlineProjection;
-use crate::{CompactionOutcome, EventSink, EventStore, PersistedEvent, StreamFilter};
+use crate::{CommitGate, CompactionOutcome, EventSink, EventStore, PersistedEvent, StreamFilter};
 use replay::{Compactable, Event, Metadata, ObservedEvent};
 
 /// Convenience marker trait for inline projections that run on Postgres.
@@ -48,13 +51,43 @@ fn resolve_projection_flush_size(store_override: Option<usize>) -> usize {
 /// The precedence itself, over values rather than the process environment, so it is
 /// testable without mutating global state.
 fn resolve_flush_size(store_override: Option<usize>, env: Option<String>) -> usize {
+    resolve_event_count(store_override, env, DEFAULT_PROJECTION_FLUSH_SIZE)
+}
+
+/// Per-store override → env var → `default`, for a count of events; below 1 is clamped
+/// to 1, so whatever it bounds always makes progress.
+fn resolve_event_count(
+    store_override: Option<usize>,
+    env: Option<String>,
+    default: usize,
+) -> usize {
     if let Some(n) = store_override {
         return n.max(1);
     }
     if let Some(n) = env.and_then(|s| s.parse::<usize>().ok()) {
         return n.max(1);
     }
-    DEFAULT_PROJECTION_FLUSH_SIZE
+    default
+}
+
+/// Built-in default for how many events a bulk append commits per segment.
+const DEFAULT_BULK_SEGMENT_SIZE: usize = 1_000;
+/// Environment variable that overrides the bulk segment size.
+const BULK_SEGMENT_SIZE_ENV_VAR: &str = "REPLAY_BULK_SEGMENT_SIZE";
+
+/// Resolve how many events a bulk append commits per segment.
+///
+/// Precedence: per-store override → `REPLAY_BULK_SEGMENT_SIZE` env var → default 1000.
+fn resolve_bulk_segment_size(store_override: Option<usize>) -> usize {
+    bulk_segment_size_or_default(
+        store_override,
+        std::env::var(BULK_SEGMENT_SIZE_ENV_VAR).ok(),
+    )
+}
+
+/// The precedence itself, over values rather than the process environment.
+fn bulk_segment_size_or_default(store_override: Option<usize>, env: Option<String>) -> usize {
+    resolve_event_count(store_override, env, DEFAULT_BULK_SEGMENT_SIZE)
 }
 
 /// Built-in default for how long a transaction of this library waits for a stream's
@@ -116,6 +149,60 @@ fn stream_lock_error(
         "waited {limit}ms for the stream row lock without getting it"
     ))
     .with_operation(operation)
+    .with_context("stream_id", stream_id)
+    .with_context("stream_lock_wait_ms", limit)
+}
+
+/// Map a failure from a statement that takes an inline projection's advisory lock, or the
+/// registry's, on behalf of `operation`: the wait is for a build or a catch-up of the
+/// projection in some process, never for a stream row, and the error says so.
+fn projection_lock_error(
+    error: sqlx::Error,
+    projection: &str,
+    wait: Duration,
+    operation: &'static str,
+) -> replay::Error {
+    if !crate::lock_wait::is_lock_not_available(&error) {
+        return crate::db_error(error)
+            .with_operation(operation)
+            .with_context("projection", projection);
+    }
+    let limit = crate::lock_wait::limit_ms(wait);
+    replay::Error::unavailable(format!(
+        "waited {limit}ms for a build or a catch-up of inline projection `{projection}` to \
+         finish without it doing so"
+    ))
+    .with_operation(operation)
+    .with_context("projection", projection)
+    .with_context("stream_lock_wait_ms", limit)
+}
+
+/// How long one attempt of `await_in_flight_commits` waits for the commit gate's lock.
+///
+/// Always finite: a stream lock wait of zero means "wait forever" for an append, but an
+/// attempt is retried anyway, and an unbounded one abandoned by a dropped call would hold
+/// a connection and queue every gated append behind it for as long as the appends in
+/// flight last.
+fn await_attempt_wait(stream_lock_wait: Duration) -> Duration {
+    if stream_lock_wait.is_zero() {
+        DEFAULT_STREAM_LOCK_WAIT
+    } else {
+        stream_lock_wait
+    }
+}
+
+/// What an append returns when the commit gate's lock was not free within the stream lock
+/// wait: an [`await_in_flight_commits`](PostgresEventStore::await_in_flight_commits) was
+/// waiting for, or holding, it the whole time.
+fn commit_gate_lock_error(error: sqlx::Error, stream_id: &str, wait: Duration) -> replay::Error {
+    if !crate::lock_wait::is_lock_not_available(&error) {
+        return crate::db_error(error);
+    }
+    let limit = crate::lock_wait::limit_ms(wait);
+    replay::Error::unavailable(format!(
+        "waited {limit}ms for the commit gate's lock without getting it"
+    ))
+    .with_operation("store_events")
     .with_context("stream_id", stream_id)
     .with_context("stream_lock_wait_ms", limit)
 }
@@ -190,6 +277,9 @@ pub struct PostgresEventStore {
     /// server abandons it. [`Duration::ZERO`] waits forever; see
     /// [`resolve_stream_lock_wait`].
     stream_lock_wait: Duration,
+    /// How many events a bulk append commits per transaction; see
+    /// [`resolve_bulk_segment_size`].
+    bulk_segment_size: usize,
 }
 
 impl PostgresEventStore {
@@ -199,6 +289,7 @@ impl PostgresEventStore {
             projections: Arc::new(Vec::new()),
             projection_flush_size: resolve_projection_flush_size(None),
             stream_lock_wait: resolve_stream_lock_wait(None),
+            bulk_segment_size: resolve_bulk_segment_size(None),
         }
     }
 
@@ -213,6 +304,7 @@ impl PostgresEventStore {
             projection_flush_size: None,
             stream_lock_wait: None,
             projection_catch_up_interval: None,
+            bulk_segment_size: None,
         }
     }
 
@@ -361,13 +453,15 @@ impl PostgresEventStore {
 /// Builder for a [`PostgresEventStore`] with inline projections.
 ///
 /// Register projections with [`register`](Self::register), then call
-/// [`build`](Self::build) to run first-time `init` and freeze the registry.
+/// [`build`](Self::build) to run first-time `init` and freeze the registry, or
+/// [`plan`](Self::plan) to learn what `build` would do without doing it.
 pub struct PostgresEventStoreBuilder {
     pool: Pool<Postgres>,
     projections: Vec<Box<ErasedPostgresProjection>>,
     projection_flush_size: Option<usize>,
     stream_lock_wait: Option<Duration>,
     projection_catch_up_interval: Option<Duration>,
+    bulk_segment_size: Option<usize>,
 }
 
 impl PostgresEventStoreBuilder {
@@ -381,6 +475,23 @@ impl PostgresEventStoreBuilder {
     /// registration or version drift: it is paged through in chunks of this many events.
     pub fn projection_flush_size(mut self, events: usize) -> Self {
         self.projection_flush_size = Some(events);
+        self
+    }
+
+    /// Cap how many events a bulk append commits per transaction
+    /// ([ADR-0034](https://github.com/funkode-io/replay/blob/main/docs/adr/0034-a-bulk-append-reaches-policies-through-a-work-queue.md)).
+    ///
+    /// [`Cqrs::execute_bulk`](crate::Cqrs::execute_bulk) commits its events in segments of
+    /// this many, each one transaction holding the segment's events, their inline-projection
+    /// rows and their bulk work. A segment is what a bulk holds at once: what it retains in
+    /// memory, how long it holds the stream row and the commit stamp every online consumer
+    /// and projection catch-up waits behind, and what a failure rolls back.
+    ///
+    /// Overrides the `REPLAY_BULK_SEGMENT_SIZE` env var and the built-in default of 1000.
+    /// Values below 1 are clamped to 1. An online append is one transaction whatever this
+    /// is set to.
+    pub fn bulk_segment_size(mut self, events: usize) -> Self {
+        self.bulk_segment_size = Some(events);
         self
     }
 
@@ -464,6 +575,152 @@ impl PostgresEventStoreBuilder {
         self
     }
 
+    /// Report what [`build`](Self::build) would do to each registered projection, without
+    /// doing it: a dry run of `build`.
+    ///
+    /// For each projection, in registration order, the plan gives its name, the version
+    /// the registry stores for it (if any), its code
+    /// [`version`](InlineProjection::version) and the [`PlannedAction`] `build` would
+    /// take — exactly `build`'s four branches, decided by the same comparison:
+    /// [`Init`](PlannedAction::Init) (first registration),
+    /// [`Rebuild`](PlannedAction::Rebuild) (`stored < code`),
+    /// [`Current`](PlannedAction::Current) (`stored == code`, catch-up only) and
+    /// [`Refuse`](PlannedAction::Refuse) (`stored > code`, `build` would return an error).
+    /// [`BuildPlan::needs_build`] is `true` when any projection would be initialised or
+    /// rebuilt.
+    ///
+    /// It is one `SELECT` in a `READ ONLY` transaction: it writes nothing, takes no
+    /// advisory lock and runs no `init`, `reset` or `handle`, so it is safe to run from a
+    /// separate process — a deploy job deciding whether a release needs a maintenance
+    /// window — while the old release is serving. The builder is left as it was, so the
+    /// same builder can go on to `build`.
+    ///
+    /// Registrations are planned in order, as `build` runs them: a name registered twice
+    /// is planned against the version its first registration would record.
+    ///
+    /// The plan is what the registry says when it is read. A `build` that runs after
+    /// another process has built the same projections finds them current.
+    pub async fn plan(&self) -> Result<BuildPlan, replay::Error> {
+        self.planned(false).await
+    }
+
+    /// [`plan`](Self::plan), plus, for every [`Current`](PlannedAction::Current)
+    /// projection, the events a catch-up would apply now
+    /// ([`owed_events`](PlannedProjection::owed_events), funkode-io/replay#345).
+    ///
+    /// The count is the predicate a catch-up pages through — committed at or above the
+    /// projection's catch-up horizon, visible in the plan's snapshot, of a declared event
+    /// type, from a transaction that did not apply this version itself — so it is what
+    /// [`PostgresEventStore::catch_up_projections`] then applies. A row without a horizon
+    /// for its version reports [`NoHorizon`](crate::OwedEvents::NoHorizon): the next
+    /// catch-up adopts the log and applies nothing. `Init`, `Rebuild` and `Refuse` entries
+    /// are not counted.
+    ///
+    /// Like `plan`, it writes nothing and takes no advisory lock: a nightly check can ask
+    /// it from a separate process while the release serves. Everything is read under one
+    /// `REPEATABLE READ`, `READ ONLY` snapshot, and what comes back is one scalar per
+    /// registered projection. The read cost is the catch-up's: it grows with the gap since
+    /// each projection's last seal — with the background task disabled, since the last
+    /// `build()` or on-demand catch-up — rather than with the log.
+    pub async fn plan_with_owed_events(&self) -> Result<BuildPlan, replay::Error> {
+        self.planned(true).await
+    }
+
+    /// The plan, counting what each `Current` projection owes when `count_owed`.
+    async fn planned(&self, count_owed: bool) -> Result<BuildPlan, replay::Error> {
+        if self.projections.is_empty() {
+            return Ok(BuildPlan::new(Vec::new()));
+        }
+
+        let operation = if count_owed {
+            "plan_with_owed_events"
+        } else {
+            "plan"
+        };
+        let names: Vec<&str> = self.projections.iter().map(|p| p.name()).collect();
+
+        // One snapshot for the registry, the cut and every count, so a count is of the
+        // gap the registry row's horizon describes; and a single statement for `plan`.
+        let mut tx = self.pool.begin().await.map_err(crate::db_error)?;
+        sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+            .execute(&mut *tx)
+            .await
+            .map_err(crate::db_error)?;
+        // Bounded by the registered names: at most one row per projection the caller
+        // registered. The horizon is read as a catch-up reads it: only for the version it
+        // was sealed at (migration 0038).
+        let stored: Vec<(String, i32, Option<String>)> = sqlx::query_as(
+            "SELECT name, version, \
+                    CASE WHEN caught_up_version = version THEN caught_up_below::text END \
+               FROM projections WHERE name = ANY($1)",
+        )
+        .bind(&names)
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(|e| crate::db_error(e).with_operation(operation))?;
+        let cut = if count_owed {
+            Some(Cut::current(&mut tx).await?)
+        } else {
+            None
+        };
+
+        // Walk the registrations in order, as `build` does. `build` reads the registry
+        // after its own earlier writes, so a name registered twice sees the version the
+        // first registration recorded: carry each Init or Rebuild forward the same way.
+        let mut versions: Vec<(&str, i32)> = stored
+            .iter()
+            .map(|(name, version, _)| (name.as_str(), *version))
+            .collect();
+        let mut planned = Vec::with_capacity(self.projections.len());
+        for projection in &self.projections {
+            let name = projection.name();
+            let code = projection.version();
+            let entry = versions.iter().position(|(stored, _)| *stored == name);
+            let mut step = PlannedProjection::new(
+                name.to_string(),
+                entry.map(|index| versions[index].1),
+                code,
+            );
+            if step.action().is_build() {
+                match entry {
+                    Some(index) => versions[index].1 = code,
+                    None => versions.push((name, code)),
+                }
+            }
+            if let (Some(cut), PlannedAction::Current) = (&cut, step.action()) {
+                // The horizon of the row as the registry holds it, for the code version: a
+                // row another registration of the same name would first build has none.
+                let horizon = stored
+                    .iter()
+                    .find(|(stored, version, _)| stored == name && *version == code)
+                    .and_then(|(_, _, horizon)| horizon.as_deref());
+                let owed = match horizon {
+                    Some(horizon) => OwedEvents::Count(
+                        catch_up::count_owed(
+                            &mut tx,
+                            name,
+                            code,
+                            projection.event_types().as_deref(),
+                            cut,
+                            horizon,
+                        )
+                        .await
+                        .map_err(|e| {
+                            e.with_operation(operation)
+                                .with_context("projection", name.to_string())
+                        })?,
+                    ),
+                    None => OwedEvents::NoHorizon,
+                };
+                step = step.with_owed_events(owed);
+            }
+            planned.push(step);
+        }
+        tx.commit().await.map_err(crate::db_error)?;
+
+        Ok(BuildPlan::new(planned))
+    }
+
     /// Run setup for the registered projections and freeze the store.
     ///
     /// For each projection, compares the stored registry version against the code
@@ -522,6 +779,7 @@ impl PostgresEventStoreBuilder {
             projections: Arc::new(registered),
             projection_flush_size: chunk_size,
             stream_lock_wait,
+            bulk_segment_size: resolve_bulk_segment_size(self.bulk_segment_size),
         };
 
         // Catch up the projections that were already current, each in a READ COMMITTED
@@ -603,11 +861,15 @@ impl PostgresEventStoreBuilder {
 
             let code = projection.version();
 
-            match stored {
+            // The one comparison `plan` reports too, so the dry run cannot disagree. Only
+            // `Init` has no stored version, so the others read it as a plain number.
+            let action = PlannedAction::decide(stored, code);
+            let stored = stored.unwrap_or_default();
+            match action {
                 // First-time registration: create the view, replay existing history so the
                 // new projection catches up to the backlog, then record the version LAST so a
                 // crash mid-replay never marks a half-built view as current.
-                None => {
+                PlannedAction::Init => {
                     tracing::info!(
                         projection = %name,
                         version = code,
@@ -646,7 +908,7 @@ impl PostgresEventStoreBuilder {
                 // Version drift: the code is newer than the stored view. Reset and rebuild
                 // from history, then record the new version LAST so a crash mid-rebuild
                 // never marks a half-built view as current.
-                Some(stored) if stored < code => {
+                PlannedAction::Rebuild => {
                     tracing::info!(
                         projection = %name,
                         stored,
@@ -684,7 +946,7 @@ impl PostgresEventStoreBuilder {
                 }
                 // Stored version is newer than the code: refuse to start. A rolled-back or
                 // older deploy must not run against a view built by newer code.
-                Some(stored) if stored > code => {
+                PlannedAction::Refuse => {
                     return Err(replay::Error::invalid_input(
                         "inline projection stored version is newer than code version",
                     )
@@ -695,7 +957,7 @@ impl PostgresEventStoreBuilder {
                 }
                 // stored == code: no reset and no replay here. What transactions that did
                 // not apply this projection appended is caught up once the build commits.
-                Some(_) => {
+                PlannedAction::Current => {
                     current.push(registered.len());
                 }
             }
@@ -833,6 +1095,61 @@ impl PostgresEventStore {
         Ok(read)
     }
 
+    /// Wait until every append that asked its commit gate before this call began has
+    /// committed or rolled back.
+    ///
+    /// The second half of switching a rule on, such as maintenance mode
+    /// ([ADR-0035](https://github.com/funkode-io/replay/blob/main/docs/adr/0035-a-command-passes-through-middleware-before-it-runs-and-before-it-commits.md)):
+    /// commit the flag a [command middleware](crate::CommandMiddleware) reads in
+    /// `before_commit`, then call this. When it returns, no append that checked the old
+    /// flag can still commit, and every later append checks the new one — provided the
+    /// middleware reads the flag as it is, not from a cache.
+    ///
+    /// It covers appends through a [`Cqrs`](crate::Cqrs) with middleware, in this process
+    /// or any other on the same database. A direct append and a `Cqrs` without middleware
+    /// ask no gate, take no lock and are not waited for.
+    ///
+    /// It waits for as long as the slowest of those appends takes, and while it waits, new
+    /// ones queue behind it, each for at most the stream lock wait (`stream_lock_wait` on
+    /// the [builder](PostgresEventStore::builder)) before it fails as
+    /// [`replay::ErrorKind::Unavailable`]. It is meant for a switch, not a request path.
+    ///
+    /// Each attempt at the lock is bounded on the server by that same stream lock wait (the
+    /// default 30s when it is zero) and retried until it succeeds: cancelling this future sends Postgres nothing, so an
+    /// unbounded wait abandoned by a dropped call would hold a pool connection, and queue
+    /// every gated append behind it, for as long as the appends in flight last (ADR-0022).
+    /// Dropped, it leaves at most one bounded wait behind.
+    pub async fn await_in_flight_commits(&self) -> Result<(), replay::Error> {
+        // Retrying is safe: whenever the lock is taken, every append that held it shared
+        // before then has ended, and every append that takes it later asks its gate after
+        // the caller's flag was committed.
+        while !self.try_await_in_flight_commits().await? {}
+        Ok(())
+    }
+
+    /// One bounded attempt at [`await_in_flight_commits`](Self::await_in_flight_commits):
+    /// `false` when the stream lock wait ran out first.
+    async fn try_await_in_flight_commits(&self) -> Result<bool, replay::Error> {
+        // Exclusive, and transaction-scoped so the lock is gone with the commit.
+        let mut transaction = self.pool.begin().await.map_err(crate::db_error)?;
+        crate::lock_wait::bound(&mut transaction, await_attempt_wait(self.stream_lock_wait))
+            .await
+            .map_err(crate::db_error)?;
+        match sqlx::query("SELECT pg_advisory_xact_lock($1, 0)")
+            .bind(COMMIT_GATE_LOCK_CLASS)
+            .execute(&mut *transaction)
+            .await
+        {
+            Ok(_) => {}
+            Err(error) if crate::lock_wait::is_lock_not_available(&error) => return Ok(false),
+            Err(error) => {
+                return Err(crate::db_error(error).with_operation("await_in_flight_commits"))
+            }
+        }
+        transaction.commit().await.map_err(crate::db_error)?;
+        Ok(true)
+    }
+
     /// Delete `stream_ids` for good, with everything this library keeps about them, and
     /// let the caller delete its own read-model rows in the same transaction.
     ///
@@ -868,8 +1185,8 @@ impl PostgresEventStore {
     /// registered it, and waits for every `build` in progress, a first registration
     /// included, so a catch-up or a rebuild never writes rows for these events after
     /// `read_models` has deleted them. Every lock wait of the transaction — `read_models`'
-    /// own statements included — is bounded by the
-    /// [stream lock wait](PostgresEventStoreBuilder::stream_lock_wait), and one that runs
+    /// own statements included — is bounded by the stream lock wait (`stream_lock_wait`
+    /// on the [builder](PostgresEventStore::builder)), and one that runs
     /// out is [`replay::ErrorKind::Unavailable`], to be retried.
     ///
     /// Nothing that refers to these streams by the transactions that wrote them is touched:
@@ -979,6 +1296,93 @@ impl PostgresEventStore {
         Ok(deleted)
     }
 
+    /// Retire an inline projection this process no longer registers: delete its registry
+    /// row and its applied marks, in one transaction, and return what was there.
+    ///
+    /// A registration the code dropped — a guard that moved into
+    /// [command middleware](crate::CommandMiddleware), say — leaves its row in the
+    /// `projections` registry for ever: no `build` removes a row, so it reads as a live
+    /// component to whoever lists the registry, and its marks are never pruned. Retiring it
+    /// takes the row, with the version it recorded, and every mark written for the name at
+    /// any version. The projection's own view is yours to drop: a retirement is a cleanup of
+    /// what the library keeps, like [`delete_streams`](Self::delete_streams).
+    ///
+    /// Idempotent: a name the registry holds no row for returns `version: None` and deletes
+    /// whatever marks it finds, so it can run at every startup of the release that dropped
+    /// the registration. A name this store registers is refused with
+    /// [`replay::ErrorKind::InvalidInput`], and nothing is changed: retire it from a store
+    /// that no longer registers it, or drop the registration first.
+    ///
+    /// It waits for a `build` or a catch-up of this projection in any process, so neither
+    /// writes the row or a mark after it. The wait is bounded by the stream lock wait
+    /// (`stream_lock_wait` on the [builder](PostgresEventStore::builder)), and one that runs
+    /// out is [`replay::ErrorKind::Unavailable`], to be retried.
+    ///
+    /// **Call it once every process runs the release that dropped the registration.** A
+    /// replica of the previous release that is *running* is unharmed: it keeps appending,
+    /// since a mark needs no row, and its catch-up finds no row and does nothing. One that
+    /// *restarts* after the retirement registers the projection again as a first
+    /// registration: it runs `init` and replays the whole history into the view as it
+    /// stands, with no `reset` — a view that adds up is doubled, one with a unique key fails
+    /// to start. Retire after the rollout; and since the call is idempotent, run it again if
+    /// a restart did slip in: that takes the row back, with the marks the previous release's
+    /// appends left.
+    pub async fn retire_projection(&self, name: &str) -> Result<RetiredProjection, replay::Error> {
+        const OPERATION: &str = "retire_projection";
+
+        if self.projections.iter().any(|p| p.name == name) {
+            return Err(replay::Error::invalid_input(format!(
+                "inline projection `{name}` is registered on this store: retire it from a \
+                 store that does not register it"
+            ))
+            .with_operation(OPERATION)
+            .with_context("projection", name.to_string()));
+        }
+
+        let failed = |error: sqlx::Error| {
+            crate::db_error(error)
+                .with_operation(OPERATION)
+                .with_context("projection", name.to_string())
+        };
+
+        let mut tx = self.pool.begin().await.map_err(crate::db_error)?;
+
+        // READ COMMITTED whatever the connection's default: the row and the marks are read
+        // after whoever held the projection's lock committed, so a build or a catch-up the
+        // retirement waited for leaves nothing behind it.
+        sqlx::query("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
+            .execute(&mut *tx)
+            .await
+            .map_err(failed)?;
+        crate::lock_wait::bound(&mut tx, self.stream_lock_wait)
+            .await
+            .map_err(failed)?;
+        retirement::lock(&mut tx, name).await.map_err(|error| {
+            projection_lock_error(error, name, self.stream_lock_wait, OPERATION)
+        })?;
+
+        let applied_marks = retirement::delete_marks(&mut tx, name)
+            .await
+            .map_err(failed)?;
+        let version = retirement::delete_row(&mut tx, name)
+            .await
+            .map_err(failed)?;
+
+        tx.commit().await.map_err(failed)?;
+
+        let retired = RetiredProjection {
+            version,
+            applied_marks,
+        };
+        tracing::info!(
+            projection = %name,
+            version = ?retired.version,
+            applied_marks = retired.applied_marks,
+            "retired an inline projection from the registry"
+        );
+        Ok(retired)
+    }
+
     /// One catch-up of one projection, in a transaction of its own.
     async fn catch_up_one(
         &self,
@@ -1085,6 +1489,7 @@ impl PostgresEventStore {
         let pool = self.pool.clone();
         let projection_flush_size = self.projection_flush_size;
         let stream_lock_wait = self.stream_lock_wait;
+        let bulk_segment_size = self.bulk_segment_size;
 
         tokio::spawn(async move {
             let mut ticker =
@@ -1103,6 +1508,7 @@ impl PostgresEventStore {
                     projections,
                     projection_flush_size,
                     stream_lock_wait,
+                    bulk_segment_size,
                 };
                 for registered in store.projections.iter() {
                     if let Err(error) = store.catch_up_one(registered, false).await {
@@ -1118,179 +1524,418 @@ impl PostgresEventStore {
     }
 }
 
-impl EventStore for PostgresEventStore {
-    async fn store_events_stream<S, ES, Sink>(
+/// Which lane an append stamps its events with
+/// ([ADR-0034](https://github.com/funkode-io/replay/blob/main/docs/adr/0034-a-bulk-append-reaches-policies-through-a-work-queue.md)).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum AppendLane {
+    /// Read by the online Policy feed: every append but a bulk one.
+    Online,
+    /// Reaches Policies only through the bulk work queue the same transaction fills.
+    Bulk,
+}
+
+/// What one append carries from event to event and from transaction to transaction: an
+/// online append's one transaction, or each of a bulk append's segments in turn.
+///
+/// It holds no event beyond the inline-projection buffer, which is flushed every
+/// `projection_flush_size` events and at every commit, so what it retains is bounded by
+/// the smaller of that size and the segment, never by the append.
+struct Appender<'s, E, Sink> {
+    store: &'s PostgresEventStore,
+    stream_id: Urn,
+    stream_type: String,
+    metadata: Metadata,
+    /// Metadata is constant for the whole append, so its JSON is built once rather than
+    /// once per event; each event then shares the document behind the cheap `Metadata`
+    /// handle.
+    metadata_json: Value,
+    /// The caller's expected version, checked against the stream head on the append's
+    /// first event only.
+    expected_version: Option<i64>,
+    is_first: bool,
+    lane: AppendLane,
+    sink: Sink,
+    /// The events of the open transaction not yet handed to the inline projections.
+    /// Populated only when projections are registered, and bounded by
+    /// `projection_flush_size`.
+    pending: Vec<PersistedEvent<Value>>,
+    /// How many events the open transaction has written.
+    written: usize,
+    _event: std::marker::PhantomData<fn(E)>,
+}
+
+impl<'s, E, Sink> Appender<'s, E, Sink>
+where
+    E: Event,
+    Sink: EventSink<E> + Send,
+{
+    fn new(
+        store: &'s PostgresEventStore,
+        stream_id: Urn,
+        stream_type: String,
+        metadata: Metadata,
+        expected_version: Option<i64>,
+        sink: Sink,
+        lane: AppendLane,
+    ) -> Self {
+        let metadata_json = metadata.to_json();
+        Self {
+            store,
+            stream_id,
+            stream_type,
+            metadata,
+            metadata_json,
+            expected_version,
+            is_first: true,
+            lane,
+            sink,
+            pending: Vec::new(),
+            written: 0,
+            _event: std::marker::PhantomData,
+        }
+    }
+
+    /// Write one event in `conn`'s transaction, hand it to the sink, and flush the
+    /// projection buffer once it holds `projection_flush_size` events.
+    async fn write(
+        &mut self,
+        conn: &mut sqlx::PgConnection,
+        event: E,
+    ) -> Result<(), replay::Error> {
+        let event_type = event.event_type().clone();
+        let event_data = serde_json::to_value(&event).map_err(crate::ser_error)?;
+        let id = Uuid::new_v4();
+
+        // Optimistic concurrency is checked once, on the append's first event. The
+        // caller's expected version is matched against the stream head inside
+        // `append_event`, whose `SELECT ... FOR UPDATE` locks the stream row for the rest
+        // of the transaction. Every later event passes a NULL expected version: the
+        // version has been incremented since — under the lock in the same transaction,
+        // or by the append's own earlier segments — so re-checking it against the
+        // original expectation would spuriously conflict.
+        let expected = if self.is_first {
+            self.expected_version
+        } else {
+            None
+        };
+
+        // The online lane keeps the statement every release before lanes used; the bulk
+        // lane names its lane to the writer that `append_event` delegates to.
+        let statement = match self.lane {
+            AppendLane::Online => {
+                "SELECT id, version, created FROM append_event($1, $2, $3, $4, $5, $6, $7)"
+            }
+            AppendLane::Bulk => {
+                "SELECT id, version, created \
+                   FROM write_event($1, $2, $3, $4, $5, $6, $7, FALSE, 'bulk')"
+            }
+        };
+        let row = sqlx::query(statement)
+            .bind(id)
+            .bind(&event_data)
+            .bind(&self.metadata_json)
+            .bind(&event_type)
+            .bind(self.stream_id.to_string())
+            .bind(&self.stream_type)
+            .bind(expected)
+            .fetch_optional(&mut *conn)
+            .await
+            .map_err(|error| {
+                stream_lock_error(
+                    error,
+                    self.stream_id.as_ref(),
+                    self.store.stream_lock_wait,
+                    "store_events",
+                )
+            })?;
+
+        // No row means an optimistic-concurrency mismatch in `append_event` (only
+        // possible on the first event). Surface it as a concurrency_error and let the
+        // transaction roll back so no partial append commits.
+        let Some(row) = row else {
+            let actual_version: i64 =
+                sqlx::query_scalar("SELECT version FROM streams WHERE id = $1")
+                    .bind(self.stream_id.to_string())
+                    .fetch_optional(&mut *conn)
+                    .await
+                    .map_err(crate::db_error)?
+                    .unwrap_or(0);
+
+            return Err(crate::concurrency_error(
+                self.stream_id.clone(),
+                self.expected_version.unwrap_or(actual_version),
+                actual_version,
+            ));
+        };
+
+        self.is_first = false;
+        self.written += 1;
+
+        let persisted_id: Uuid = row.get("id");
+        let version: i64 = row.get("version");
+        let created: chrono::DateTime<Utc> = row.get("created");
+
+        // Notify the sink as each event is appended (inside the transaction) so a
+        // consumer can fold events as they stream, without the store retaining the
+        // whole batch. The sink is an infallible observer and cannot abort the txn.
+        self.sink.on_event(&PersistedEvent {
+            id: persisted_id,
+            r#type: event_type.clone(),
+            version,
+            aggregate_version: None,
+            compacted_snapshot: false,
+            observed: ObservedEvent {
+                data: event,
+                stream_id: self.stream_id.clone(),
+                metadata: self.metadata.clone(),
+                created,
+            },
+        });
+
+        if !self.store.projections.is_empty() {
+            self.pending.push(PersistedEvent {
+                id: persisted_id,
+                r#type: event_type,
+                version,
+                aggregate_version: None,
+                compacted_snapshot: false,
+                observed: ObservedEvent {
+                    data: event_data,
+                    stream_id: self.stream_id.clone(),
+                    metadata: self.metadata.clone(),
+                    created,
+                },
+            });
+
+            // Flush on the same transaction, then drop the events. A failure here
+            // aborts the transaction exactly as a failure at its end would, rolling
+            // back the chunks already applied along with the event rows.
+            if self.pending.len() >= self.store.projection_flush_size {
+                self.store.apply_projections(conn, &self.pending).await?;
+                self.pending.clear();
+            }
+        }
+
+        Ok(())
+    }
+
+    /// Finish the open transaction: the projections' last chunk and their applied
+    /// mark, the bulk work its events owe, the commit gate, the commit, and a NOTIFY.
+    async fn commit<Gate: CommitGate>(
+        &mut self,
+        mut transaction: sqlx::Transaction<'static, Postgres>,
+        gate: Gate,
+    ) -> Result<(), replay::Error> {
+        let written = std::mem::take(&mut self.written);
+        if !self.pending.is_empty() {
+            self.store
+                .apply_projections(&mut transaction, &self.pending)
+                .await?;
+            self.pending.clear();
+        }
+        if written > 0 && !self.store.projections.is_empty() {
+            self.store.mark_applied(&mut transaction).await?;
+        }
+        if written > 0 && self.lane == AppendLane::Bulk {
+            PostgresEventStore::queue_bulk_work(&mut transaction, &self.stream_type).await?;
+        }
+
+        // No gap between the check and the commit (ADR-0035): a gate that asks anything is
+        // asked under the commit gate's lock, held shared until this transaction ends, so
+        // `await_in_flight_commits` waits for it to commit or roll back. An open gate's
+        // answer cannot change, so a direct append takes nothing.
+        if !gate.always_continues() {
+            sqlx::query("SELECT pg_advisory_xact_lock_shared($1, 0)")
+                .bind(COMMIT_GATE_LOCK_CLASS)
+                .execute(&mut *transaction)
+                .await
+                .map_err(|error| {
+                    commit_gate_lock_error(
+                        error,
+                        self.stream_id.as_ref(),
+                        self.store.stream_lock_wait,
+                    )
+                })?;
+        }
+
+        // The commit gate (ADR-0035): last, after every insert and inline projection
+        // write, so it has the final word. Returning early drops the transaction, which
+        // rolls it back, projection writes included.
+        // A middleware's error is returned as it is, so it is not decorated here.
+        gate.check().await.into_result()?;
+
+        transaction.commit().await.map_err(crate::db_error)?;
+
+        // Best-effort NOTIFY: wake any waiting policy tasks immediately so they react
+        // without waiting for the next poll interval. Errors are silently swallowed —
+        // polling remains the correctness baseline and a missed notification is caught
+        // on the next interval.
+        if written > 0 {
+            let _ = sqlx::query("SELECT pg_notify($1, $2)")
+                .bind(crate::REPLAY_NOTIFY_CHANNEL)
+                .bind(&self.stream_type)
+                .execute(&self.store.pool)
+                .await;
+        }
+
+        Ok(())
+    }
+}
+
+impl PostgresEventStore {
+    /// Open a transaction for the append, its wait for the stream row bounded.
+    ///
+    /// The first write takes the stream row with `SELECT ... FOR UPDATE` and holds it for
+    /// the rest of the transaction. Bounding the wait here is what lets an abandoned
+    /// append end on the server and hand its connection back, instead of holding one for
+    /// as long as the blocker lasts (funkode-io/replay#205).
+    async fn begin_append(&self) -> Result<sqlx::Transaction<'static, Postgres>, replay::Error> {
+        let mut transaction = self.pool.begin().await.map_err(crate::db_error)?;
+        crate::lock_wait::bound(&mut transaction, self.stream_lock_wait)
+            .await
+            .map_err(crate::db_error)?;
+        Ok(transaction)
+    }
+
+    /// [`EventStore::store_events_stream`] on the **bulk lane**, committed in **segments**
+    /// (ADR-0034).
+    ///
+    /// Every event is stamped `lane = 'bulk'`. The append commits every
+    /// [`bulk_segment_size`](PostgresEventStoreBuilder::bulk_segment_size) events, each
+    /// segment one transaction holding its events, their inline-projection rows, its
+    /// applied mark and — before it commits — one row of `policy_bulk_work` per event for
+    /// each Policy registered on the bulk lane that tracks this stream's type. `gate` is
+    /// asked once per segment, before that segment commits.
+    ///
+    /// A segment's transaction opens when its first event arrives, so a producer that
+    /// waits between segments holds no transaction, no stream row and no commit stamp
+    /// while it waits. A failure — the producer's, a write's, a projection's, the gate's
+    /// — rolls back the segment it is in and is returned; earlier segments stand, as if
+    /// the domain had issued them as separate commands. Optimistic concurrency is
+    /// checked on the first event only.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn store_bulk_events_stream<S, ES, Sink, Gate>(
         &self,
         stream_id: &S::StreamId,
         stream_type: String,
         metadata: replay::Metadata,
         domain_events: ES,
         expected_version: Option<i64>,
-        mut sink: Sink,
+        sink: Sink,
+        gate: Gate,
     ) -> Result<(), replay::Error>
     where
         S: replay::EventStream,
         ES: TryStream<Ok = S::Event, Error = replay::Error> + Send,
         Sink: EventSink<S::Event> + Send,
+        Gate: CommitGate + Clone,
     {
-        let mut transaction = self.pool.begin().await.map_err(crate::db_error)?;
-        let stream_id: Urn = stream_id.clone().into();
-
-        // `append_event` takes the stream row with `SELECT ... FOR UPDATE` and holds it
-        // for the rest of this transaction. Bounding the wait here is what lets an
-        // abandoned append end on the server and hand its connection back, instead of
-        // holding one for as long as the blocker lasts (funkode-io/replay#205).
-        crate::lock_wait::bound(&mut transaction, self.stream_lock_wait)
-            .await
-            .map_err(crate::db_error)?;
-
-        // Metadata is constant for the whole append, so its JSON is built once here
-        // rather than once per event; each event then shares the document behind the
-        // cheap `Metadata` handle.
-        let metadata_json = metadata.to_json();
-
-        // Track the appended events so registered inline projections can be applied
-        // inside this same transaction. The buffer is populated *only* when projections
-        // are registered — bulk producers without projections stream straight through —
-        // and is flushed every `projection_flush_size` events, so peak retention is
-        // O(flush size) rather than O(append size).
-        let has_projections = !self.projections.is_empty();
-        let flush_size = self.projection_flush_size;
-        let mut appended: Vec<PersistedEvent<Value>> = Vec::new();
-        let mut appended_count: usize = 0;
-
-        // Consume the producer one event at a time so a large append (e.g. 160k rows)
-        // never has to live fully in memory.
+        let mut appender = Appender::new(
+            self,
+            stream_id.clone().into(),
+            stream_type,
+            metadata,
+            expected_version,
+            sink,
+            AppendLane::Bulk,
+        );
         let mut domain_events = std::pin::pin!(domain_events.into_stream());
 
-        let mut is_first = true;
-        while let Some(event) = domain_events.try_next().await? {
-            let event_type = event.event_type().clone();
-            let event_data = serde_json::to_value(&event).map_err(crate::ser_error)?;
-            let id = Uuid::new_v4();
+        let mut appended_any = false;
+        while let Some(first) = domain_events.try_next().await? {
+            appended_any = true;
+            let mut transaction = self.begin_append().await?;
+            appender.write(&mut transaction, first).await?;
 
-            // Optimistic concurrency is checked once, on the first append only. The caller's
-            // expected version is matched against the stream head inside `append_event`,
-            // whose `SELECT ... FOR UPDATE` locks the stream row for the rest of the
-            // transaction. Subsequent appends pass a NULL expected version: the version has
-            // been incremented under the lock we already hold, so re-checking it against the
-            // original expectation would spuriously conflict.
-            let expected = if is_first { expected_version } else { None };
-
-            let row = sqlx::query(
-                "SELECT id, version, created FROM append_event($1, $2, $3, $4, $5, $6, $7)",
-            )
-            .bind(id)
-            .bind(&event_data)
-            .bind(&metadata_json)
-            .bind(&event_type)
-            .bind(stream_id.to_string())
-            .bind(&stream_type)
-            .bind(expected)
-            .fetch_optional(&mut *transaction)
-            .await
-            .map_err(|error| {
-                stream_lock_error(
-                    error,
-                    stream_id.as_ref(),
-                    self.stream_lock_wait,
-                    "store_events",
-                )
-            })?;
-
-            // No row means an optimistic-concurrency mismatch in `append_event` (only
-            // possible on the first append). Surface it as a concurrency_error and let the
-            // transaction roll back so no partial append commits.
-            let Some(row) = row else {
-                let actual_version: i64 =
-                    sqlx::query_scalar("SELECT version FROM streams WHERE id = $1")
-                        .bind(stream_id.to_string())
-                        .fetch_optional(&mut *transaction)
-                        .await
-                        .map_err(crate::db_error)?
-                        .unwrap_or(0);
-
-                return Err(crate::concurrency_error(
-                    stream_id.clone(),
-                    expected_version.unwrap_or(actual_version),
-                    actual_version,
-                ));
-            };
-
-            is_first = false;
-
-            let persisted_id: Uuid = row.get("id");
-            let version: i64 = row.get("version");
-            let created: chrono::DateTime<Utc> = row.get("created");
-
-            // Notify the sink as each event is appended (inside the transaction) so a
-            // consumer can fold events as they stream, without the store retaining the
-            // whole batch. The sink is an infallible observer and cannot abort the txn.
-            sink.on_event(&PersistedEvent {
-                id: persisted_id,
-                r#type: event_type.clone(),
-                version,
-                aggregate_version: None,
-                compacted_snapshot: false,
-                observed: ObservedEvent {
-                    data: event,
-                    stream_id: stream_id.clone(),
-                    metadata: metadata.clone(),
-                    created,
-                },
-            });
-
-            if has_projections {
-                appended.push(PersistedEvent {
-                    id: persisted_id,
-                    r#type: event_type,
-                    version,
-                    aggregate_version: None,
-                    compacted_snapshot: false,
-                    observed: ObservedEvent {
-                        data: event_data,
-                        stream_id: stream_id.clone(),
-                        metadata: metadata.clone(),
-                        created,
-                    },
-                });
-
-                // Flush on the same transaction, then drop the events. A failure here
-                // aborts the append exactly as an end-of-batch failure would, rolling
-                // back the chunks already applied along with the event rows.
-                if appended.len() >= flush_size {
-                    self.apply_projections(&mut transaction, &appended).await?;
-                    appended.clear();
+            let mut ended = false;
+            while appender.written < self.bulk_segment_size {
+                match domain_events.try_next().await? {
+                    Some(event) => appender.write(&mut transaction, event).await?,
+                    None => {
+                        ended = true;
+                        break;
+                    }
                 }
             }
 
-            appended_count += 1;
+            appender.commit(transaction, gate.clone()).await?;
+            if ended {
+                return Ok(());
+            }
         }
 
-        // Whatever the last chunk left over.
-        if has_projections && !appended.is_empty() {
-            self.apply_projections(&mut transaction, &appended).await?;
-            appended.clear();
+        // A bulk that produced nothing writes nothing, but its gate is still asked, as
+        // an online append that writes nothing asks it.
+        if !appended_any {
+            gate.check().await.into_result()?;
         }
-        if has_projections && appended_count > 0 {
-            self.mark_applied(&mut transaction).await?;
-        }
-
-        transaction.commit().await.map_err(crate::db_error)?;
-
-        // Best-effort NOTIFY: wake any waiting policy tasks immediately so they
-        // react without waiting for the next poll interval.  Errors are silently
-        // swallowed — polling remains the correctness baseline and a missed
-        // notification is caught on the next interval.
-        if appended_count > 0 {
-            let _ = sqlx::query("SELECT pg_notify($1, $2)")
-                .bind(crate::REPLAY_NOTIFY_CHANNEL)
-                .bind(&stream_type)
-                .execute(&self.pool)
-                .await;
-        }
-
         Ok(())
+    }
+
+    /// Queue this transaction's bulk-lane events for every Policy registered on the bulk
+    /// lane that tracks `stream_type`, one row per event per Policy.
+    ///
+    /// One statement, run in the database: the events are found by the transaction that
+    /// wrote them, through `idx_events_commit_txid_position`, so nothing about the append
+    /// is held here whatever its size. The registrations it fans out over are the ones
+    /// committed when it runs.
+    async fn queue_bulk_work(
+        conn: &mut sqlx::PgConnection,
+        stream_type: &str,
+    ) -> Result<(), replay::Error> {
+        sqlx::query(
+            "INSERT INTO policy_bulk_work (policy, global_position) \
+             SELECT r.policy, e.global_position \
+               FROM events e \
+               JOIN policy_bulk_registrations r \
+                 ON r.tracked_stream_types IS NULL OR $1 = ANY(r.tracked_stream_types) \
+              WHERE e.commit_txid = pg_current_xact_id() AND e.lane = 'bulk' \
+             ON CONFLICT DO NOTHING",
+        )
+        .bind(stream_type)
+        .execute(conn)
+        .await
+        .map_err(crate::db_error)?;
+        Ok(())
+    }
+}
+
+impl EventStore for PostgresEventStore {
+    async fn store_events_stream<S, ES, Sink, Gate>(
+        &self,
+        stream_id: &S::StreamId,
+        stream_type: String,
+        metadata: replay::Metadata,
+        domain_events: ES,
+        expected_version: Option<i64>,
+        sink: Sink,
+        gate: Gate,
+    ) -> Result<(), replay::Error>
+    where
+        S: replay::EventStream,
+        ES: TryStream<Ok = S::Event, Error = replay::Error> + Send,
+        Sink: EventSink<S::Event> + Send,
+        Gate: CommitGate,
+    {
+        // One transaction for the whole append, however many events the producer
+        // yields: the producer is consumed one event at a time, so a large append (e.g.
+        // 160k rows) never has to live fully in memory, and it commits or rolls back
+        // as one.
+        let mut appender = Appender::new(
+            self,
+            stream_id.clone().into(),
+            stream_type,
+            metadata,
+            expected_version,
+            sink,
+            AppendLane::Online,
+        );
+        let mut transaction = self.begin_append().await?;
+        let mut domain_events = std::pin::pin!(domain_events.into_stream());
+        while let Some(event) = domain_events.try_next().await? {
+            appender.write(&mut transaction, event).await?;
+        }
+        appender.commit(transaction, gate).await
     }
 
     fn stream_events<E: Event>(
@@ -1539,6 +2184,7 @@ impl Clone for PostgresEventStore {
             projections: self.projections.clone(),
             projection_flush_size: self.projection_flush_size,
             stream_lock_wait: self.stream_lock_wait,
+            bulk_segment_size: self.bulk_segment_size,
         }
     }
 }
@@ -1599,9 +2245,48 @@ mod tests {
     use std::time::Duration;
 
     use super::{
-        resolve_flush_size, stream_lock_wait_or_default, DEFAULT_PROJECTION_FLUSH_SIZE,
+        await_attempt_wait, bulk_segment_size_or_default, resolve_flush_size,
+        stream_lock_wait_or_default, DEFAULT_BULK_SEGMENT_SIZE, DEFAULT_PROJECTION_FLUSH_SIZE,
         DEFAULT_STREAM_LOCK_WAIT,
     };
+
+    /// A stream lock wait of zero opts an append out of the bound; an attempt to await
+    /// the commits in flight stays bounded, so a dropped call never waits forever.
+    #[test]
+    fn an_await_attempt_is_bounded_even_when_the_stream_lock_wait_is_not() {
+        assert_eq!(await_attempt_wait(Duration::ZERO), DEFAULT_STREAM_LOCK_WAIT);
+        assert_eq!(
+            await_attempt_wait(Duration::from_millis(500)),
+            Duration::from_millis(500)
+        );
+    }
+
+    #[test]
+    fn the_bulk_segment_size_falls_back_to_the_built_in_default() {
+        assert_eq!(
+            bulk_segment_size_or_default(None, None),
+            DEFAULT_BULK_SEGMENT_SIZE
+        );
+        assert_eq!(
+            bulk_segment_size_or_default(None, Some("not-a-number".into())),
+            DEFAULT_BULK_SEGMENT_SIZE
+        );
+    }
+
+    #[test]
+    fn the_bulk_segment_size_reads_the_env_var_and_a_store_override_beats_it() {
+        assert_eq!(bulk_segment_size_or_default(None, Some("250".into())), 250);
+        assert_eq!(
+            bulk_segment_size_or_default(Some(40), Some("250".into())),
+            40
+        );
+    }
+
+    #[test]
+    fn a_zero_bulk_segment_size_is_clamped_to_one_so_a_segment_always_holds_an_event() {
+        assert_eq!(bulk_segment_size_or_default(Some(0), None), 1);
+        assert_eq!(bulk_segment_size_or_default(None, Some("0".into())), 1);
+    }
 
     #[test]
     fn flush_size_falls_back_to_the_built_in_default() {
