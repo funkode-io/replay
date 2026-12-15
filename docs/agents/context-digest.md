@@ -1,6 +1,6 @@
 # Context digest: replay
 
-<!-- built from 453146b fingerprint e578b2e444604857 on 2026-12-15; refresh: run the context-digest skill -->
+<!-- built from 453146b fingerprint ea37debd732b762d on 2026-12-15; refresh: run the context-digest skill -->
 
 A map, not a summary: one line per term, decision, section and tunable, each pointing at
 the source. Read this, then only the sections your ticket touches.

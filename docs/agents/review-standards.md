@@ -58,14 +58,10 @@ tables, or the `events` log and its functions, these are violations:
 
 ## Headers say what the code does
 
-PR #357 shipped `after_logical_restore()`, a name that says when, not what; three panel
-rounds read the doc comment and the body and never asked what the header said alone.
 These are violations:
 
-- a new or changed header that cannot be read without its doc comment or body: a name
-  that says when, where or why but not what, or parameters and a return type that leave
-  the effect to the body (blocking when the header is public, a note otherwise);
-- an inline comment beside code whose fact a name or an extracted function could carry
-  (a note, naming the header that would replace it).
+- a header (name, parameters, return type; a type and its fields) that needs its doc
+  comment or body to say what it does: blocking when public, a note otherwise;
+- an inline comment carrying a fact a name or an extracted function could carry: a note.
 
-`///` and `//!` are documentation, not comments in this sense: they are exempt.
+`///` and `//!` are documentation, not comments: exempt.
