@@ -87,6 +87,24 @@ body whether the upgrade rolls with writes flowing or needs a write freeze, as a
 online-safe. The release notes copy that line (`docs/agents/release.md`); what a reviewer
 treats as a violation is in `docs/agents/review-standards.md`.
 
+## Headers say what the code does
+
+Code is understood from its headers alone: a function's name, parameters and return
+type; a type's name and its fields or variants; a trait's name and its methods. A reader
+must not need the comment or the body to know what a declaration does, so a name that
+says when, where or why, but not what, fails: `after_logical_restore()` fails;
+`reset_after_logical_restore() -> Result<RestoreReport, Error>` passes, a reset, after a
+logical restore, that yields a report or an error. It follows that inline comments are
+kept to the minimum: wherever a name or an extracted function can carry the fact, it
+does and the comment goes; only a reason no header can carry, such as a constraint from
+outside the code, stays as a comment. Documentation comments (`///`, `//!`, what
+crates.io renders) are not comments in this sense: they document the library for its
+users and stay.
+
+This is a rule because a comment doing a name's job hides the behaviour from every call
+site, and reviewers, human and panel alike, read signatures first. What counts as a
+violation when reviewing is in `docs/agents/review-standards.md`.
+
 ## Agent skills
 
 Skills are installed, never vendored. `skills-lock.json` at the root names the ones this

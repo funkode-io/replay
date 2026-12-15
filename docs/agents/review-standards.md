@@ -55,3 +55,17 @@ tables, or the `events` log and its functions, these are violations:
   standalone `VALIDATE CONSTRAINT` takes `SHARE UPDATE EXCLUSIVE` and lets appends run,
   as 0.16.0's migration 0039 did);
 - a `docs/releases/<version>.md` whose Migration table lacks the Online-safe column.
+
+## Headers say what the code does
+
+PR #357 shipped `after_logical_restore()`, a name that says when, not what; three panel
+rounds read the doc comment and the body and never asked what the header said alone.
+These are violations:
+
+- a new or changed header that cannot be read without its doc comment or body: a name
+  that says when, where or why but not what, or parameters and a return type that leave
+  the effect to the body (blocking when the header is public, a note otherwise);
+- an inline comment beside code whose fact a name or an extracted function could carry
+  (a note, naming the header that would replace it).
+
+`///` and `//!` are documentation, not comments in this sense: they are exempt.

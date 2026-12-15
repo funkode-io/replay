@@ -1,9 +1,9 @@
 # Context digest: replay
 
-<!-- built from 453146b fingerprint dbaf39931bffe9ec on 2026-12-13; refresh: run the context-digest skill -->
+<!-- built from 453146b fingerprint e578b2e444604857 on 2026-12-15; refresh: run the context-digest skill -->
 
 A map, not a summary: one line per term, decision, section and tunable, each pointing at
-the authoritative text. Read this, then only the sections your ticket touches.
+the source. Read this, then only the sections your ticket touches.
 
 ## Read this first
 
@@ -22,6 +22,7 @@ the authoritative text. Read this, then only the sections your ticket touches.
 - [Bounded memory: no unbounded collections in library code](../../AGENTS.md#bounded-memory-no-unbounded-collections-in-library-code)
 - [Events record facts, not state](../../AGENTS.md#events-record-facts-not-state)
 - [Rollout effect](../../AGENTS.md#rollout-effect)
+- [Headers say what the code does](../../AGENTS.md#headers-say-what-the-code-does)
 - [Agent skills](../../AGENTS.md#agent-skills)
 
 ## Crate and module map
@@ -45,7 +46,7 @@ the authoritative text. Read this, then only the sections your ticket touches.
 | `persistence/src/policy_runner/bulk_lane.rs` | 34 | The bulk lane worker and registrations | `it/policy_bulk_lane*.rs`, `policy_online_ignores_bulk.rs`, `bulk_segment_allocations.rs` |
 | `persistence/src/policy_frontier.rs` | 65 | `PollPlan`: which streams a poll reads and where the rotation stops | `it/policy_per_stream_feed.rs`, `policy_backlog.rs` |
 | `persistence/src/policy.rs`, `policy_status.rs`, `policy_liveness.rs`, `policy_narration.rs` | 103 | `PolicySettings`, `Lanes`, `StartAt`; status; liveness; narration | `it/policy_liveness.rs`, `policy_daemon.rs` |
-| `persistence/tests/migrations/*.sql` | | Migrations 0001 to 0042, numbered independently of ADRs | `tests/common/migrations.rs` |
+| `persistence/tests/migrations/*.sql` | | Migrations 0001 to 0042 | `tests/common/migrations.rs` |
 
 Test harness: `persistence/tests/common/` (Postgres via testcontainers, policy harness,
 allocation report). Fixtures: `persistence/tests/fixtures/`.
@@ -193,13 +194,13 @@ Numbers 0018 and 0021 are each used twice; cite by file name.
 
 - `origin` (`carlos-verdes/replay`) has issues disabled: every `gh` call needs `--repo funkode-io/replay` (`docs/agents/issue-tracker.md`).
 - `CLAUDE.md` symlinks `AGENTS.md`: edit `AGENTS.md` only.
-- ADR numbers 0018 and 0021 are each taken twice; link by file name, not number. The next ADR number is 0037.
+- The next ADR number is 0037; 0018 and 0021 are each taken twice, so link by file name.
 - Migrations are numbered independently of ADRs (`persistence/tests/migrations/0034_…` is not ADR-0034) and live under `tests/`, where consumers copy them from (README, Migrations).
-- A zero `REPLAY_STREAM_LOCK_WAIT_MS` disables the bound; a zero `REPLAY_DISPATCH_TIMEOUT_MS` reads as unset and keeps the 30 s default (README, Stream lock wait).
+- A zero `REPLAY_STREAM_LOCK_WAIT_MS` disables the bound; a zero `REPLAY_DISPATCH_TIMEOUT_MS` keeps the 30 s default (README, Stream lock wait).
 - `REPLAY_BLOCKED_WARN_AFTER_SECS` and the `Blocked` status are gone; README names them only to say so.
 - A Policy tracks only its stream types when its whole filter is `ForStreamTypes`; any other filter tracks every stream (ADR-0031).
 - An online Policy never sees a bulk-lane event; `Lanes::Online` is the default at registration (CONTEXT, Lane).
 - The `Makefile` targets `gitRebase` and `gitAmmend` force-push: forbidden on a branch with an open PR (`AGENTS.md`, Preserving Review History).
-- `Cargo.lock` is gitignored in this library workspace; do not commit it (`docs/agents/release.md`).
+- `Cargo.lock` is gitignored; do not commit it (`docs/agents/release.md`).
 - `es-replay-macros-tests` is never published; its `0.1.1` on crates.io is an accident.
 - `[profile.test]` keeps `debug = "line-tables-only"` (`Cargo.toml`, #247).
