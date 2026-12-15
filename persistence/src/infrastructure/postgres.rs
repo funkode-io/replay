@@ -802,8 +802,8 @@ impl PostgresEventStoreBuilder {
     /// Three set-based statements, each reporting its row count; no row is read into the
     /// process. The restamp rewrites every event row once, which is the cost the operator
     /// pays for the restore.
-    pub async fn after_logical_restore(&self) -> Result<RestoreReport, replay::Error> {
-        const OPERATION: &str = "after_logical_restore";
+    pub async fn reset_after_logical_restore(&self) -> Result<RestoreReport, replay::Error> {
+        const OPERATION: &str = "reset_after_logical_restore";
         let failed = |error: sqlx::Error| crate::db_error(error).with_operation(OPERATION);
 
         let mut tx = begin_maintenance(&self.pool, resolve_stream_lock_wait(self.stream_lock_wait))
@@ -817,7 +817,7 @@ impl PostgresEventStoreBuilder {
             return Err(replay::Error::invalid_input(
                 "the schema is behind migration 0038, which adds the catch-up horizon and \
                  the applied marks: run the migrations first, then call \
-                 after_logical_restore() again",
+                 reset_after_logical_restore() again",
             )
             .with_operation(OPERATION)
             .with_context("migration", "0038"));

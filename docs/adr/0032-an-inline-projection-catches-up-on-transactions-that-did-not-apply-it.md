@@ -247,7 +247,7 @@ exactly once. What a projection must still tolerate, and the docs say so:
   (`pg_dump`/`pg_restore`, logical replication, blue/green) carries commit stamps, horizons
   and marks the new cluster's counter can fall below or repeat, so every such move resets
   the stamps to the pre-stamp sentinel and clears horizons and marks
-  (`PostgresEventStoreBuilder::after_logical_restore()`, #355), and the next catch-up
+  (`PostgresEventStoreBuilder::reset_after_logical_restore()`, #355), and the next catch-up
   adopts the log.
   A physical restore or promotion keeps the counter. Commit stamps already carry this
   assumption for the policy feed (ADR-0030).

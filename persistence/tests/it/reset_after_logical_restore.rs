@@ -1,4 +1,4 @@
-//! `after_logical_restore()` resets what a `pg_dump`/`pg_restore` into another cluster
+//! `reset_after_logical_restore()` resets what a `pg_dump`/`pg_restore` into another cluster
 //! carries over: commit stamps, catch-up horizons and applied marks that name the old
 //! cluster's transaction ids (funkode-io/replay#355).
 //!
@@ -182,7 +182,7 @@ fn echo(event: &replay_persistence::ObservedEvent<ProbeEvent>) -> Vec<Dispatch> 
 /// The call under test, on a migrated schema.
 async fn reset_after_restore(pool: &PgPool) -> RestoreReport {
     PostgresEventStore::builder(pool.clone())
-        .after_logical_restore()
+        .reset_after_logical_restore()
         .await
         .expect("the call must succeed on a migrated schema")
 }
@@ -308,18 +308,19 @@ struct RestoredDatabase {
 /// The shape the tests through the Policy harness start from: a store with an inline
 /// projection and a Policy run before the backup; one more append while the Policy runner
 /// is down; the restore lands in a cluster whose counter is far below the dump's ids; the
-/// operator has migrated and is about to call `after_logical_restore()`.
+/// operator has migrated and is about to call `reset_after_logical_restore()`.
 async fn restored_database() -> RestoredDatabase {
-    let mut harness = PolicyDaemonHarness::start("after_logical_restore", |builder, policy| {
-        builder
-            .reconcile_every(SAFETY_NET)
-            .register_policy_fn::<ProbeEvent, _>(
-                policy,
-                PolicySettings::new().starting_at(StartAt::Beginning),
-                echo,
-            )
-    })
-    .await;
+    let mut harness =
+        PolicyDaemonHarness::start("reset_after_logical_restore", |builder, policy| {
+            builder
+                .reconcile_every(SAFETY_NET)
+                .register_policy_fn::<ProbeEvent, _>(
+                    policy,
+                    PolicySettings::new().starting_at(StartAt::Beginning),
+                    echo,
+                )
+        })
+        .await;
     let pool = harness.pool().clone();
 
     // Before the backup: three pings, each applied live and echoed by the Policy.
@@ -409,7 +410,7 @@ async fn a_second_call_before_the_deploy_reports_zeros_and_changes_nothing_postg
     let stamps_before = stamps(pool).await;
 
     let again = PostgresEventStore::builder(pool.clone())
-        .after_logical_restore()
+        .reset_after_logical_restore()
         .await
         .expect("a repeated call must succeed");
 
@@ -606,7 +607,7 @@ async fn a_failure_in_the_last_reset_leaves_the_events_and_the_registry_unchange
     .expect("installing the trigger must succeed");
 
     PostgresEventStore::builder(pool.clone())
-        .after_logical_restore()
+        .reset_after_logical_restore()
         .await
         .expect_err("the call must fail when the marks cannot be dropped");
 
@@ -637,7 +638,7 @@ async fn a_schema_behind_migration_0038_is_refused_and_left_unchanged_postgres_t
     assert!(stamps_before.iter().all(|stamp| stamp != SENTINEL));
 
     let refused = PostgresEventStore::builder(pool.clone())
-        .after_logical_restore()
+        .reset_after_logical_restore()
         .await
         .expect_err("a schema behind 0038 must be refused");
     assert_eq!(
@@ -661,7 +662,7 @@ async fn a_schema_behind_migration_0038_is_refused_and_left_unchanged_postgres_t
         .await
         .expect("the rest of the migrations must succeed");
     let report = PostgresEventStore::builder(pool.clone())
-        .after_logical_restore()
+        .reset_after_logical_restore()
         .await
         .expect("the call must succeed once migrated");
     assert_eq!(report.events_restamped, 1);

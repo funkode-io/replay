@@ -10,7 +10,7 @@
 
 use sqlx::PgConnection;
 
-/// What [`PostgresEventStoreBuilder::after_logical_restore`](crate::PostgresEventStoreBuilder::after_logical_restore)
+/// What [`PostgresEventStoreBuilder::reset_after_logical_restore`](crate::PostgresEventStoreBuilder::reset_after_logical_restore)
 /// reset.
 ///
 /// All three are zero when the call found nothing of the old cluster left: a second call,

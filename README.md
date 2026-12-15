@@ -1926,11 +1926,11 @@ commit stamps, horizons and marks name transaction ids of the old cluster, which
 one may not have reached yet, or may hand out again: a restored stamp ahead of the new
 counter is invisible to the adoption snapshot and would be caught up — applied again — once
 the counter reaches it. Run the migrations, then, before the first append or `build()`,
-call `after_logical_restore()` on the builder, then deploy:
+call `reset_after_logical_restore()` on the builder, then deploy:
 
 ```rust,ignore
 let report = PostgresEventStore::builder(pool.clone())
-    .after_logical_restore()
+    .reset_after_logical_restore()
     .await?;
 println!(
     "restamped {} events, cleared {} projections, dropped {} marks",
