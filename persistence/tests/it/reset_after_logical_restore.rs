@@ -2,11 +2,12 @@
 //! carries over: commit stamps, catch-up horizons and applied marks that name the old
 //! cluster's transaction ids (funkode-io/replay#355).
 //!
-//! No test runs `pg_dump`: the defect is the state a restore leaves, and the tests
+//! One test runs `pg_dump` and `pg_restore` into a fresh server, the condition the issue
+//! describes. The others simulate it: the defect is the state a restore leaves, and they
 //! reproduce it directly by shifting every stored transaction id above the server's
 //! counter, which is what a dump of a cluster whose counter ran ahead looks like once
-//! restored. Most tests shift far enough that the counter never gets there; the one that
-//! shows nothing is applied twice shifts a little and moves the counter past the dump's
+//! restored. Most shift far enough that the counter never gets there; the ones that show
+//! nothing is applied twice keep the distance small and move the counter past the dump's
 //! ids. Every assertion is on what an operator can see: the columns themselves, the
 //! report, the view, and the commands the Policy dispatched.
 
@@ -228,6 +229,30 @@ async fn view_rows(pool: &PgPool) -> (i64, i64) {
         .expect("reading the view must succeed")
 }
 
+/// The highest commit stamp any event carries.
+async fn highest_stamp(pool: &PgPool) -> i64 {
+    sqlx::query_scalar("SELECT MAX(commit_txid::text::bigint) FROM events")
+        .fetch_one(pool)
+        .await
+        .expect("reading the highest stamp must succeed")
+}
+
+/// The next transaction id the server hands out. Read off a snapshot, which takes none.
+async fn next_transaction_id(pool: &PgPool) -> i64 {
+    sqlx::query_scalar("SELECT pg_snapshot_xmax(pg_current_snapshot())::text::bigint")
+        .fetch_one(pool)
+        .await
+        .expect("reading the counter must succeed")
+}
+
+/// How many migrations the migrator has recorded as applied.
+async fn applied_migrations(pool: &PgPool) -> i64 {
+    sqlx::query_scalar("SELECT COUNT(*) FROM _sqlx_migrations")
+        .fetch_one(pool)
+        .await
+        .expect("counting the applied migrations must succeed")
+}
+
 // ── The simulated restore ────────────────────────────────────────────────────
 
 /// Leave the database as a restore of an old cluster's dump leaves it: every stored
@@ -254,10 +279,7 @@ async fn shift_stored_transaction_ids(pool: &PgPool, shift: u64) -> i64 {
         every_stamp_is_ahead_of_the_counter(pool).await,
         "the simulated dump's ids sit above this server's counter"
     );
-    sqlx::query_scalar("SELECT MAX(commit_txid::text::bigint) FROM events")
-        .fetch_one(pool)
-        .await
-        .expect("reading the highest stamp must succeed")
+    highest_stamp(pool).await
 }
 
 /// Whether every stamp names a transaction this server has not reached. Read off a
@@ -572,6 +594,128 @@ async fn after_the_call_the_view_applies_nothing_twice_and_matches_a_rebuild_pos
     drop(store);
     let _rebuilt = store_with_view(&pool, 2).await;
     assert_eq!(view_rows(&pool).await, before_rebuild);
+}
+
+/// The condition the issue describes, with a real dump: `pg_dump` of a cluster whose
+/// counter has run ahead, `pg_restore` into a fresh cluster whose counter sits below every
+/// id the dump carries. The dump arrives faithful, the migrator finds nothing to run, the
+/// call resets it, the first `build()` adopts the log, and when the fresh cluster's counter
+/// reaches and passes the dump's ids, still nothing is applied twice. Two servers of their
+/// own: a dump is of a cluster, and the target's counter must be a fresh cluster's.
+#[tokio::test]
+async fn a_dump_restored_into_a_fresh_cluster_is_reset_and_nothing_is_applied_twice_postgres_test()
+{
+    // The old cluster: its counter has run ahead of where a fresh cluster's starts, so the
+    // stamps it hands out are ids the fresh cluster has not reached.
+    let old_cluster = start_postgres_server().await;
+    let old_pool = pool_on(&old_cluster).await;
+    MIGRATOR
+        .run(&old_pool)
+        .await
+        .expect("migrations must succeed");
+    let fresh_start = next_transaction_id(&old_pool).await;
+    burn_transaction_ids_past(&old_pool, fresh_start + A_LITTLE_AHEAD as i64).await;
+
+    // Before the backup: four pings, each applied live; then the backup, writers quiesced.
+    let store = store_with_view(&old_pool, 1).await;
+    let cqrs = Cqrs::new(store.clone());
+    for (stream, tag) in [
+        (LEDGER, "one"),
+        (LEDGER, "two"),
+        (LEDGER, "three"),
+        (SIDE, "aside"),
+    ] {
+        ping(&old_pool, &cqrs, stream, tag).await;
+    }
+    drop(cqrs);
+    drop(store);
+    let old_stamps = stamps(&old_pool).await;
+    let old_horizons = horizons(&old_pool).await;
+    let old_marks = marks(&old_pool).await;
+    let old_highest_stamp = highest_stamp(&old_pool).await;
+    assert_eq!(view_rows(&old_pool).await, (4, 4));
+    assert!(matches!(old_horizons.as_slice(), [(Some(_), Some(1))]));
+    assert!(old_marks > 0, "the appends left marks");
+    old_pool.close().await;
+
+    // The dump, restored into a fresh cluster.
+    let fresh_cluster = start_postgres_server().await;
+    old_cluster.restore_dump_into(&fresh_cluster).await;
+    drop(old_cluster);
+    let pool = pool_on(&fresh_cluster).await;
+
+    // The dump is faithful, and the ids it carries sit above the fresh cluster's counter.
+    assert_eq!(event_count(&pool).await, 4);
+    assert_eq!(stamps(&pool).await, old_stamps);
+    assert_eq!(horizons(&pool).await, old_horizons);
+    assert_eq!(marks(&pool).await, old_marks);
+    assert_eq!(view_rows(&pool).await, (4, 4));
+    assert!(
+        every_stamp_is_ahead_of_the_counter(&pool).await,
+        "the dump's ids name transactions the fresh cluster has not reached"
+    );
+
+    // The operator migrates: the dump carries `_sqlx_migrations`, so nothing runs.
+    let migrations_restored = applied_migrations(&pool).await;
+    MIGRATOR.run(&pool).await.expect("migrations must succeed");
+    assert_eq!(
+        applied_migrations(&pool).await,
+        migrations_restored,
+        "the migrator finds every migration applied"
+    );
+
+    let report = reset_after_restore(&pool).await;
+
+    assert_eq!(
+        report,
+        RestoreReport {
+            events_restamped: 4,
+            projections_cleared: 1,
+            applied_marks_dropped: old_marks as u64,
+        }
+    );
+    assert!(
+        stamps(&pool).await.iter().all(|stamp| stamp == SENTINEL),
+        "every event carries the sentinel"
+    );
+    assert_eq!(horizons(&pool).await, vec![(None, None)]);
+    assert_eq!(marks(&pool).await, 0);
+
+    // Deploy: the projection adopts the restored log.
+    let store = store_with_view(&pool, 1).await;
+    assert_eq!(
+        view_rows(&pool).await,
+        (4, 4),
+        "adoption applies nothing twice"
+    );
+    assert_eq!(
+        store.catch_up_projections().await.unwrap(),
+        0,
+        "nothing is owed after the adoption"
+    );
+
+    // The fresh cluster hands out the ids the dump carried, and moves past them.
+    burn_transaction_ids_past(&pool, old_highest_stamp).await;
+    assert_eq!(
+        store.catch_up_projections().await.unwrap(),
+        0,
+        "the restored events are history to the catch-up, not owed, once the counter has \
+         passed the ids they carried before the restamp"
+    );
+    assert_eq!(
+        view_rows(&pool).await,
+        (4, 4),
+        "nothing is applied twice once the counter has passed the dump's ids"
+    );
+
+    // New appends are applied live, and the view holds what a fresh rebuild holds.
+    let cqrs = Cqrs::new(store.clone());
+    ping(&pool, &cqrs, LEDGER, "four").await;
+    assert_eq!(view_rows(&pool).await, (5, 5));
+    drop(cqrs);
+    drop(store);
+    let _rebuilt = store_with_view(&pool, 2).await;
+    assert_eq!(view_rows(&pool).await, (5, 5));
 }
 
 /// The three resets are one transaction: when the last of them fails, the events and the

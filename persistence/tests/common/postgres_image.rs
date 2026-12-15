@@ -21,6 +21,7 @@ use std::time::Duration;
 
 use sqlx::{Connection, PgConnection};
 use testcontainers_modules::postgres;
+use testcontainers_modules::testcontainers::core::{CmdWaitFor, ExecCommand};
 use testcontainers_modules::testcontainers::runners::AsyncRunner;
 use testcontainers_modules::testcontainers::{ContainerAsync, ContainerRequest, ImageExt};
 use tokio::sync::{OnceCell, OwnedSemaphorePermit, Semaphore};
@@ -30,6 +31,12 @@ include!("../../src/infrastructure/postgres_tag.rs");
 
 /// The port the server listens on inside the container.
 pub const POSTGRES_PORT: u16 = 5432;
+
+/// The superuser the image creates, which every connection and `pg_dump` runs as.
+const POSTGRES_USER: &str = "postgres";
+
+/// The superuser's password, the `postgres` module's default.
+const POSTGRES_PASSWORD: &str = "postgres";
 
 /// Connections the shared server accepts.
 ///
@@ -71,7 +78,7 @@ enum Owner {
     Shared,
     /// A server of the test's own, and the permit that admitted it.
     Dedicated {
-        _container: Box<ContainerAsync<postgres::Postgres>>,
+        container: Box<ContainerAsync<postgres::Postgres>>,
         _permit: OwnedSemaphorePermit,
     },
 }
@@ -95,6 +102,59 @@ impl TestDatabase {
     /// The connection URL of the test's database.
     pub fn url(&self) -> String {
         url(&self.host, self.port, &self.database)
+    }
+
+    /// Dumps this database with `pg_dump` and restores the dump into `target` with
+    /// `pg_restore`, as an operator moving a database to another cluster does. Panics
+    /// unless both are dedicated servers: the pipeline runs inside this server's
+    /// container and reaches the target's over Docker's bridge network.
+    pub async fn restore_dump_into(&self, target: &TestDatabase) {
+        let source = self
+            .dedicated_server()
+            .expect("the dump's source must be a server of its own: start_postgres_server()");
+        let target_ip = target
+            .dedicated_server()
+            .expect("the dump's target must be a server of its own: start_postgres_server()")
+            .get_bridge_ip_address()
+            .await
+            .expect("failed to read the target container's bridge address");
+        let pipeline = format!(
+            "set -o pipefail && \
+             pg_dump --format=custom --username={POSTGRES_USER} --dbname={} \
+             | pg_restore --no-owner --host={target_ip} --port={POSTGRES_PORT} \
+                 --username={POSTGRES_USER} --dbname={}",
+            self.database,
+            target.database()
+        );
+        let mut restore = source
+            .exec(
+                ExecCommand::new(["sh", "-c", &pipeline])
+                    .with_env_vars([("PGPASSWORD", POSTGRES_PASSWORD)])
+                    .with_cmd_ready_condition(CmdWaitFor::exit()),
+            )
+            .await
+            .expect("failed to run pg_dump | pg_restore in the source container");
+        let exit_code = restore
+            .exit_code()
+            .await
+            .expect("failed to read the pipeline's exit code");
+        let stderr = restore
+            .stderr_to_vec()
+            .await
+            .expect("failed to read the pipeline's stderr");
+        assert_eq!(
+            exit_code,
+            Some(0),
+            "pg_dump | pg_restore failed:\n{}",
+            String::from_utf8_lossy(&stderr)
+        );
+    }
+
+    fn dedicated_server(&self) -> Option<&ContainerAsync<postgres::Postgres>> {
+        match &self.owner {
+            Owner::Dedicated { container, .. } => Some(container),
+            Owner::Shared => None,
+        }
     }
 }
 
@@ -131,7 +191,7 @@ impl Drop for TestDatabase {
 }
 
 fn url(host: &str, port: u16, database: &str) -> String {
-    format!("postgres://postgres:postgres@{host}:{port}/{database}")
+    format!("postgres://{POSTGRES_USER}:{POSTGRES_PASSWORD}@{host}:{port}/{database}")
 }
 
 /// A fresh database on the binary's shared server, which starts on first use.
@@ -188,7 +248,7 @@ pub async fn start_postgres_server() -> TestDatabase {
         port,
         database: "postgres".to_owned(),
         owner: Owner::Dedicated {
-            _container: Box::new(container),
+            container: Box::new(container),
             _permit: permit,
         },
     }
