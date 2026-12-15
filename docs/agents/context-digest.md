@@ -1,6 +1,6 @@
 # Context digest: replay
 
-<!-- built from 453146b fingerprint e816ce56f7917820 on 2026-12-15; refresh: run the context-digest skill -->
+<!-- built from 453146b fingerprint 4a74dd82d392e768 on 2026-12-15; refresh: run the context-digest skill -->
 
 A map, not a summary: one line per term, decision, section and tunable, each pointing at
 the source. Read this, then only the sections your ticket touches.
@@ -167,7 +167,7 @@ Numbers 0018 and 0021 are each used twice; cite by file name.
 | Env var | Builder | Default | README |
 | --- | --- | --- | --- |
 | `REPLAY_PROJECTION_FLUSH_SIZE` | `builder(pool).projection_flush_size(n)` | 500 | [Batching: a single append…](../../README.md#batching-a-single-append-may-arrive-as-several-calls) |
-| `REPLAY_PROJECTION_CATCH_UP_SECS` | `builder(pool).projection_catch_up_interval(d)` | 60 s; 0 disables the task | [Rolling deploys](../../README.md#rolling-deploys-catching-up-on-appends-that-did-not-apply-it) (`reset_after_logical_restore()`) |
+| `REPLAY_PROJECTION_CATCH_UP_SECS` | `builder(pool).projection_catch_up_interval(d)` | 60 s; 0 disables the task | [Rolling deploys](../../README.md#rolling-deploys-catching-up-on-appends-that-did-not-apply-it) |
 | `REPLAY_POLICY_RECONCILE_SECS` | | 300 s; cadence, never whether | [How a policy tracks where it is](../../README.md#how-a-policy-tracks-where-it-is) |
 | | `PolicyRunnerBuilder::reconcile_window(NonZeroU32)` | 10,000 stream rows per statement | same |
 | `REPLAY_MAX_CAUSATION_DEPTH` | `PolicySettings::new().with_max_causation_depth(n)` | 10 | [Loop prevention](../../README.md#loop-prevention) |
