@@ -116,6 +116,7 @@ trait TargetSession: Send {
         &'s mut self,
         dispatch: Dispatch,
         metadata: Metadata,
+        retry: Box<dyn FnOnce() -> Option<Dispatch> + Send + 's>,
     ) -> BoxFuture<'s, Result<(), replay::Error>>;
 }
 
@@ -142,6 +143,7 @@ where
         &'s mut self,
         dispatch: Dispatch,
         metadata: Metadata,
+        retry: Box<dyn FnOnce() -> Option<Dispatch> + Send + 's>,
     ) -> BoxFuture<'s, Result<(), replay::Error>> {
         Box::pin(async move {
             let expected_version = dispatch.expected_version();
@@ -162,33 +164,71 @@ where
                 return Ok(());
             }
 
-            self.cqrs
+            let result = self
+                .cqrs
                 .execute_cached(
                     &mut self.loaded,
                     &id,
-                    metadata,
+                    metadata.clone(),
                     command,
                     self.services,
                     expected_version,
                 )
                 .await
-                .map_err(Into::into)?;
-            Ok(())
+                .map_err(Into::into);
+            match result {
+                Err(error) if error.kind() == replay::ErrorKind::Conflict => {
+                    let Some(dispatch) = retry() else {
+                        return Err(error);
+                    };
+                    let (id, command) = dispatch.into_parts::<A>().map_err(|_| error)?;
+                    self.cqrs
+                        .execute_cached(
+                            &mut self.loaded,
+                            &id,
+                            metadata,
+                            command,
+                            self.services,
+                            None,
+                        )
+                        .await
+                        .map_err(Into::into)
+                }
+                result => result,
+            }
         })
     }
 }
 
 #[derive(PartialEq, Eq, Hash)]
-struct DispatchTarget(TypeId, String);
+struct DispatchTarget<S = String> {
+    aggregate_type: TypeId,
+    stream_id: S,
+}
 
-impl DispatchTarget {
-    fn of(dispatch: &Dispatch) -> Self {
+impl<'a> DispatchTarget<&'a str> {
+    fn of(dispatch: &'a Dispatch) -> Self {
         // PostgreSQL keys streams by full text. Urn equality ignores optional components.
-        Self(dispatch.target(), dispatch.target_stream_id().to_string())
+        Self {
+            aggregate_type: dispatch.target(),
+            stream_id: dispatch.target_stream_id().as_str(),
+        }
     }
 
-    fn matches(&self, dispatch: &Dispatch) -> bool {
-        self.0 == dispatch.target() && self.1 == dispatch.target_stream_id().as_str()
+    fn into_owned(self) -> DispatchTarget {
+        DispatchTarget {
+            aggregate_type: self.aggregate_type,
+            stream_id: self.stream_id.to_owned(),
+        }
+    }
+}
+
+impl DispatchTarget {
+    fn as_borrowed(&self) -> DispatchTarget<&str> {
+        DispatchTarget {
+            aggregate_type: self.aggregate_type,
+            stream_id: &self.stream_id,
+        }
     }
 }
 
@@ -207,15 +247,22 @@ impl<'a> ReactionSessions<'a> {
         if let Some(index) = self.position(target) {
             return self.0.remove(index).map(|(_, session)| session);
         }
-        if self.0.len() == MAX_REACTION_SESSIONS {
-            self.0.pop_front();
-        }
         None
     }
 
     fn keep(&mut self, target: DispatchTarget, session: Box<dyn TargetSession + 'a>) {
+        if self.0.len() == MAX_REACTION_SESSIONS {
+            self.0.pop_front();
+        }
         self.0.push_back((target, session));
     }
+}
+
+struct SharedDispatch<'a, 's> {
+    sessions: &'s mut ReactionSessions<'a>,
+    target: DispatchTarget,
+    policy: &'s RegisteredPolicy,
+    ordinal: usize,
 }
 
 /// Postgres NOTIFY channel used to wake waiting policy tasks after an append.
@@ -4056,8 +4103,8 @@ impl Delivery<'_> {
             pending.begin(attempt);
             let dispatches = policy.react_erased(raw);
             let mut dispatches = dispatches.into_iter();
-            let mut sessions = ReactionSessions::default();
             let mut ordinal = 0;
+            let mut sessions = ReactionSessions::default();
             let mut executed = 0usize;
             let mut need_retry = false;
             let mut busy = None;
@@ -4069,21 +4116,26 @@ impl Delivery<'_> {
 
             while let Some(dispatch) = dispatches.next() {
                 let identity = DispatchIdentity::of(ordinal, &dispatch);
-                ordinal += 1;
                 pending.dispatching(identity.clone());
-                let target = DispatchTarget::of(&dispatch);
+                let target = DispatchTarget::of(&dispatch).into_owned();
                 // Scan the existing reaction buffer to avoid a second, unbounded target index.
                 let share_load = sessions.position(&target).is_some()
                     || dispatches
                         .as_slice()
                         .iter()
-                        .any(|next| target.matches(next));
+                        .any(|next| target.as_borrowed() == DispatchTarget::of(next));
                 let running = self.execute_dispatch_within(
                     global_position,
                     raw,
                     dispatch,
-                    share_load.then_some(&mut sessions),
+                    share_load.then_some(SharedDispatch {
+                        sessions: &mut sessions,
+                        target,
+                        policy,
+                        ordinal,
+                    }),
                 );
+                ordinal += 1;
                 // Inside a hold, a dispatch is raced against the worker standing down
                 // as the backoff is: a stand-down that waited for the dispatch could
                 // still advance the event, or park it, for a worker no longer leading.
@@ -4328,7 +4380,7 @@ impl Delivery<'_> {
         global_position: i64,
         raw: &PersistedEvent<Value>,
         dispatch: Dispatch,
-        sessions: Option<&mut ReactionSessions<'a>>,
+        shared: Option<SharedDispatch<'a, '_>>,
     ) -> Result<(), replay::Error> {
         let policy_name = self.policy_name;
         let executor = self.executors.get(&dispatch.target()).ok_or_else(|| {
@@ -4348,17 +4400,27 @@ impl Delivery<'_> {
             err.with_operation("policy_drain")
                 .with_context("policy", policy_name)
                 .with_context("aggregate", dispatch.aggregate_name())
-        });
+        })?;
 
-        let Some(sessions) = sessions else {
-            return executor.execute(self.cqrs, dispatch, metadata?).await;
+        let Some(SharedDispatch {
+            sessions,
+            target,
+            policy,
+            ordinal,
+        }) = shared
+        else {
+            return executor.execute(self.cqrs, dispatch, metadata).await;
         };
 
-        let target = DispatchTarget::of(&dispatch);
-        // An after hook can time out after the session has already stored a load.
         let previous = sessions.take(&target);
         let mut session = previous.unwrap_or_else(|| executor.session(self.cqrs));
-        session.execute(dispatch, metadata?).await?;
+        session
+            .execute(
+                dispatch,
+                metadata,
+                Box::new(|| policy.react_erased(raw).into_iter().nth(ordinal)),
+            )
+            .await?;
         sessions.keep(target, session);
         Ok(())
     }
@@ -4370,7 +4432,7 @@ impl Delivery<'_> {
         global_position: i64,
         raw: &PersistedEvent<Value>,
         dispatch: Dispatch,
-        sessions: Option<&mut ReactionSessions<'a>>,
+        shared: Option<SharedDispatch<'a, '_>>,
     ) -> Result<(), DispatchFailure> {
         let policy_name = self.policy_name;
         let limit = self.dispatch_timeout;
@@ -4381,7 +4443,7 @@ impl Delivery<'_> {
 
         match tokio::time::timeout(
             limit,
-            self.execute_dispatch(global_position, raw, dispatch, sessions),
+            self.execute_dispatch(global_position, raw, dispatch, shared),
         )
         .await
         {
