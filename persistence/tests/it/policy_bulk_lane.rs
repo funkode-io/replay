@@ -7,7 +7,8 @@
 //! `react`, dispatches grouped by target stream and deletes what it claimed. What is
 //! asserted is what a consumer and an operator can see: the commands each Policy
 //! dispatched and in what order, the rows of `policy_bulk_work`, and — for the grouped
-//! dispatch — how many times the target aggregate was loaded.
+//! dispatch — how many times the target aggregate was loaded. The same tally fixture
+//! exercises shared loads on the online lane.
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -567,12 +568,13 @@ async fn commands_aimed_at_one_target_load_it_once_per_batch_postgres_test() {
     harness.shutdown().await;
 }
 
-/// An online policy issues two unconditional counts, then a count that needs an open tally.
-fn count_three_times(event: &ObservedEvent<ProbeEvent>) -> Vec<Dispatch> {
+const ONLINE_TALLY: &str = "online";
+
+fn count_twice_then_if_open(event: &ObservedEvent<ProbeEvent>) -> Vec<Dispatch> {
     if !matches!(event.data, ProbeEvent::Pinged { .. }) {
         return vec![];
     }
-    let id = TallyUrn::new("online").unwrap();
+    let id = TallyUrn::new(ONLINE_TALLY).unwrap();
     vec![
         Dispatch::to::<Tally>(
             id.clone(),
@@ -604,17 +606,17 @@ async fn online_reaction_loads_its_target_once_postgres_test() {
             .register_policy_fn::<ProbeEvent, _>(
                 policy,
                 PolicySettings::new().starting_at(StartAt::Beginning),
-                count_three_times,
+                count_twice_then_if_open,
             )
     })
     .await;
-    let id = TallyUrn::new("online").unwrap();
+    let id = TallyUrn::new(ONLINE_TALLY).unwrap();
     write_tally_event(harness.pool(), id.to_urn().as_ref(), &TallyEvent::Opened).await;
     let trigger = harness.ping("trigger", "count").await;
     harness.await_passed(trigger.global_position).await;
 
     assert_eq!(
-        counted(&harness, "online").await,
+        counted(&harness, ONLINE_TALLY).await,
         ["opened", "first", "second", "third"]
     );
     assert_eq!(TALLY_LOADS.load(Ordering::SeqCst), 1);
@@ -706,7 +708,7 @@ async fn online_reaction_reloads_after_an_outside_write_postgres_test() {
                 .register_policy_fn::<ProbeEvent, _>(
                     policy,
                     PolicySettings::new().starting_at(StartAt::Beginning),
-                    count_three_times,
+                    count_twice_then_if_open,
                 )
         },
     )
@@ -717,7 +719,7 @@ async fn online_reaction_reloads_after_an_outside_write_postgres_test() {
     harness.await_passed(trigger.global_position).await;
 
     assert_eq!(
-        counted(&harness, "online").await,
+        counted(&harness, ONLINE_TALLY).await,
         ["first", "second", "opened", "third"]
     );
     assert_eq!(TALLY_LOADS.load(Ordering::SeqCst), 2);
@@ -1043,6 +1045,69 @@ impl CommandMiddleware for ArmOnSecondCommand {
             Next::Continue
         })
     }
+}
+
+async fn run_online_decision_race(
+    label: &str,
+    react: fn(&ObservedEvent<ProbeEvent>) -> Vec<Dispatch>,
+) -> PolicyDaemonHarness {
+    let middleware = ArmOnSecondCommand::default();
+    let pool = Arc::clone(&middleware.pool);
+    let harness =
+        PolicyDaemonHarness::start_with_middleware(label, middleware, move |builder, policy| {
+            builder
+                .register_services::<Tally>(())
+                .register_policy_fn::<ProbeEvent, _>(
+                    policy,
+                    PolicySettings::new().starting_at(StartAt::Beginning),
+                    react,
+                )
+        })
+        .await;
+    pool.set(harness.pool().clone())
+        .expect("the pool is set once");
+    let trigger = harness.ping("trigger", "count").await;
+    harness.await_passed(trigger.global_position).await;
+    harness
+}
+
+#[tokio::test]
+async fn online_reaction_retries_a_shared_target_conflict_postgres_test() {
+    let _counting = count_tally_loads().await;
+    let harness = run_online_decision_race("online_shared_race", count_twice_then_if_open).await;
+
+    assert_eq!(
+        counted(&harness, ONLINE_TALLY).await,
+        ["first", "opened", "first", "second", "third"]
+    );
+    assert_eq!(TALLY_LOADS.load(Ordering::SeqCst), 2);
+    assert_eq!(harness.parked_row_count().await, 0);
+    harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn online_reaction_keeps_one_off_targets_unconditional_postgres_test() {
+    let _counting = count_tally_loads().await;
+    let harness = run_online_decision_race("online_one_off_race", |event| {
+        if !matches!(event.data, ProbeEvent::Pinged { .. }) {
+            return vec![];
+        }
+        ["first", "second"]
+            .map(|target| {
+                Dispatch::to::<Tally>(
+                    TallyUrn::new(target).unwrap(),
+                    TallyCommand::Count { tag: target.into() },
+                )
+            })
+            .into()
+    })
+    .await;
+
+    assert_eq!(counted(&harness, "first").await, ["first"]);
+    assert_eq!(counted(&harness, "second").await, ["opened", "second"]);
+    assert_eq!(TALLY_LOADS.load(Ordering::SeqCst), 2);
+    assert_eq!(harness.parked_row_count().await, 0);
+    harness.shutdown().await;
 }
 
 /// A write landing while the handler decides — after the head was checked — does not

@@ -26,7 +26,6 @@ use serde_json::{Map, Value};
 use sqlx::{Pool, Postgres, QueryBuilder, Row};
 use tokio::sync::{broadcast, watch};
 use tokio::task::JoinHandle;
-use urn::Urn;
 
 use replay::{Aggregate, Dispatch, Metadata, ObservedEvent, Policy};
 
@@ -148,7 +147,7 @@ where
             let expected_version = dispatch.expected_version();
             let (id, command) = dispatch.into_parts::<A>().map_err(|_| {
                 replay::Error::internal("policy dispatch payload type mismatch")
-                    .with_operation("policy_bulk_execute")
+                    .with_operation("policy_execute")
             })?;
 
             // A command that names the version it expects is decided as `execute` decides
@@ -179,12 +178,45 @@ where
     }
 }
 
-/// Limit the number of loaded aggregates held by one online reaction attempt, regardless
-/// of how many different streams it dispatches to. Eviction starts with the least
-/// recently used session.
+#[derive(PartialEq, Eq, Hash)]
+struct DispatchTarget(TypeId, String);
+
+impl DispatchTarget {
+    fn of(dispatch: &Dispatch) -> Self {
+        // PostgreSQL keys streams by full text. Urn equality ignores optional components.
+        Self(dispatch.target(), dispatch.target_stream_id().to_string())
+    }
+
+    fn matches(&self, dispatch: &Dispatch) -> bool {
+        self.0 == dispatch.target() && self.1 == dispatch.target_stream_id().as_str()
+    }
+}
+
+// Bound the number of retained aggregate instances independently of reaction fan-out.
 const MAX_REACTION_SESSIONS: usize = 16;
 
-type ReactionSessions<'a> = VecDeque<((TypeId, Urn), Box<dyn TargetSession + 'a>)>;
+#[derive(Default)]
+struct ReactionSessions<'a>(VecDeque<(DispatchTarget, Box<dyn TargetSession + 'a>)>);
+
+impl<'a> ReactionSessions<'a> {
+    fn position(&self, target: &DispatchTarget) -> Option<usize> {
+        self.0.iter().position(|(key, _)| key == target)
+    }
+
+    fn take(&mut self, target: &DispatchTarget) -> Option<Box<dyn TargetSession + 'a>> {
+        if let Some(index) = self.position(target) {
+            return self.0.remove(index).map(|(_, session)| session);
+        }
+        if self.0.len() == MAX_REACTION_SESSIONS {
+            self.0.pop_front();
+        }
+        None
+    }
+
+    fn keep(&mut self, target: DispatchTarget, session: Box<dyn TargetSession + 'a>) {
+        self.0.push_back((target, session));
+    }
+}
 
 /// Postgres NOTIFY channel used to wake waiting policy tasks after an append.
 /// Policy tasks LISTEN on this channel; `PostgresEventStore::store_events`
@@ -4023,8 +4055,9 @@ impl Delivery<'_> {
         loop {
             pending.begin(attempt);
             let dispatches = policy.react_erased(raw);
-            let share_loads = dispatches.len() > 1;
-            let mut sessions = ReactionSessions::new();
+            let mut dispatches = dispatches.into_iter();
+            let mut sessions = ReactionSessions::default();
+            let mut ordinal = 0;
             let mut executed = 0usize;
             let mut need_retry = false;
             let mut busy = None;
@@ -4034,14 +4067,22 @@ impl Delivery<'_> {
             // failure, which starts the retry budget afresh from there.
             let mut budget_starts_now = false;
 
-            for (ordinal, dispatch) in dispatches.into_iter().enumerate() {
+            while let Some(dispatch) = dispatches.next() {
                 let identity = DispatchIdentity::of(ordinal, &dispatch);
+                ordinal += 1;
                 pending.dispatching(identity.clone());
+                let target = DispatchTarget::of(&dispatch);
+                // Scan the existing reaction buffer to avoid a second, unbounded target index.
+                let share_load = sessions.position(&target).is_some()
+                    || dispatches
+                        .as_slice()
+                        .iter()
+                        .any(|next| target.matches(next));
                 let running = self.execute_dispatch_within(
                     global_position,
                     raw,
                     dispatch,
-                    share_loads.then_some(&mut sessions),
+                    share_load.then_some(&mut sessions),
                 );
                 // Inside a hold, a dispatch is raced against the worker standing down
                 // as the backoff is: a stand-down that waited for the dispatch could
@@ -4313,35 +4354,15 @@ impl Delivery<'_> {
             return executor.execute(self.cqrs, dispatch, metadata?).await;
         };
 
-        let key = (dispatch.target(), dispatch.target_stream_id().clone());
-        // Own the session while the dispatch runs. Failure or timeout (including in
-        // an after hook) drops it before another dispatch can use it.
-        let previous = sessions.iter().position(|(target, _)| target == &key);
-        let session = previous.and_then(|index| sessions.remove(index));
-        let metadata = metadata?;
-        if dispatch.expected_version().is_some() {
-            drop(session);
-            return executor.execute(self.cqrs, dispatch, metadata).await;
-        }
-
-        let mut session = match session {
-            Some((_, session)) => session,
-            None => {
-                if sessions.len() == MAX_REACTION_SESSIONS {
-                    sessions.pop_front();
-                }
-                executor.session(self.cqrs)
-            }
-        };
-        session.execute(dispatch, metadata).await?;
-        sessions.push_back((key, session));
+        let target = DispatchTarget::of(&dispatch);
+        // An after hook can time out after the session has already stored a load.
+        let previous = sessions.take(&target);
+        let mut session = previous.unwrap_or_else(|| executor.session(self.cqrs));
+        session.execute(dispatch, metadata?).await?;
+        sessions.keep(target, session);
         Ok(())
     }
 
-    /// Execute one dispatch, bounded in time.
-    ///
-    /// Execute one dispatch, abandoning it after [`Self::dispatch_timeout`].
-    ///
     /// Cancelling the future is all a timeout can do: work the reaction moved
     /// onto another task keeps running, unobserved (ADR-0018).
     async fn execute_dispatch_within<'a>(

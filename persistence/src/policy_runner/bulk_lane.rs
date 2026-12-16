@@ -29,8 +29,8 @@ use super::{
     causation_metadata, event_causation_depth, merge_dispatch_metadata, panic_message,
     parked_nothing, resolve_checkpoint_batch_size, resolve_dispatch_timeout, resolve_max_depth,
     resolve_read_batch_size, write_dead_letter, AggregateExecutor, DeadLetterWrite,
-    DispatchFailure, DispatchIdentity, Parking, StandDown, Stop, TargetSession, TrackedStreams,
-    MAX_DISPATCH_RETRIES, PANIC_ERROR_KIND,
+    DispatchFailure, DispatchIdentity, DispatchTarget, Parking, StandDown, Stop, TargetSession,
+    TrackedStreams, MAX_DISPATCH_RETRIES, PANIC_ERROR_KIND,
 };
 use crate::policy::RegisteredPolicy;
 use crate::policy_liveness::LivenessHandle;
@@ -263,7 +263,7 @@ impl BulkDelivery<'_> {
         let max_depth = resolve_max_depth(self.policy.settings());
         let mut groups: Vec<TargetGroup> = Vec::new();
         // Bounded by the batch's commands, as `groups` is.
-        let mut by_target: HashMap<(TypeId, String), usize> = HashMap::new();
+        let mut by_target: HashMap<DispatchTarget, usize> = HashMap::new();
 
         for (event, (global_position, raw)) in events.iter().enumerate() {
             let depth = event_causation_depth(raw);
@@ -309,7 +309,7 @@ impl BulkDelivery<'_> {
             };
 
             for (ordinal, dispatch) in dispatches.into_iter().enumerate() {
-                let key = (dispatch.target(), dispatch.target_stream_id().to_string());
+                let key = DispatchTarget::of(&dispatch);
                 let index = *by_target.entry(key).or_insert_with(|| {
                     groups.push(TargetGroup {
                         aggregate: dispatch.target(),

@@ -630,10 +630,8 @@ impl Cqrs<PostgresEventStore> {
     /// there once the command commits: [`execute`](Self::execute) with the load shared
     /// across commands.
     ///
-    /// What lets the bulk lane's worker dispatch every command a batch aims at one
-    /// stream with one load of its aggregate (ADR-0034). The load happens inside the
-    /// middleware chain, as in `execute`, so a middleware that stops the command stops
-    /// the load too.
+    /// The load happens after the middleware's before hooks, so a rejected command
+    /// leaves the stream unread.
     ///
     /// A cached instance is reused only while the stream's head is the one it was loaded
     /// or last appended at — compared by `stream_seq`, which a compaction does not reset,
