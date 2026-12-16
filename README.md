@@ -1923,19 +1923,39 @@ each projection version exactly once. But:
 
 **After a logical restore** (`pg_dump`/`pg_restore` into another cluster), the restored
 commit stamps, horizons and marks name transaction ids of the old cluster, which the new
-one may not have reached yet, or may hand out again. Before the first append, give every
-restored event the pre-stamp sentinel (`0`, what events written before migration 0018
-carry, ordering before every real id) and make every projection adopt the restored log as
-it stands:
+one may not have reached yet, or may hand out again: a restored stamp ahead of the new
+counter is invisible to the adoption snapshot and would be caught up — applied again — once
+the counter reaches it. Run the migrations, then, before the first append or `build()`,
+call `reset_after_logical_restore()` on the builder, then deploy:
 
-```sql
-UPDATE events SET commit_txid = '0'::xid8 WHERE commit_txid <> '0'::xid8;
-UPDATE projections SET caught_up_below = NULL, caught_up_version = NULL;
-TRUNCATE projection_applied_transactions;
+```rust,ignore
+let report = PostgresEventStore::builder(pool.clone())
+    .reset_after_logical_restore()
+    .await?;
+println!(
+    "restamped {} events, cleared {} projections, dropped {} marks",
+    report.events_restamped, report.projections_cleared, report.applied_marks_dropped
+);
 ```
 
-Without the first statement, a restored stamp ahead of the new counter is invisible to the
-adoption snapshot and would be caught up — applied again — once the counter reaches it.
+In one transaction it gives every restored event the pre-stamp sentinel (`0`, what events
+written before migration 0018 carry, ordering before every real id), clears every
+projection's horizon so the next `build()` or catch-up adopts the restored log as it
+stands, and drops the applied marks. It needs no registered projection. A second call
+before the first `build()` or append changes nothing and reports zeros; never call it on a
+store that has been live since the restore: the statements cannot tell the old cluster's
+ids from the new one's, so the live stamps and horizons would be reset too, and an event a
+catch-up still owed would be adopted without being applied. On a schema behind migration
+0038 — a dump taken before it — the call refuses and tells you to migrate first; it never
+resets part of the state.
+
+Policies need nothing beyond this call: the sweep walks `global_position` above the
+persisted `policy_cursors.discovered_through`, a Policy's place in a stream is its
+`stream_seq`, and the late-write lookup's state lives in the leader's memory and starts
+empty. The restamp itself is required for the bulk lane: a bulk append queues Policy work
+for the events that carry its own commit stamp, so a restored stamp the new counter hands
+out again would queue the old cluster's events for every bulk Policy. It also stops the
+late-write lookup from re-reading the old cluster's stamps once the counter reaches them.
 
 Adoption applies nothing, so a gap the backup still held is not caught up after the restore.
 Take the backup with writers quiesced and after a `catch_up_projections()` has returned, or

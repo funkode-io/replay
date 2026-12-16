@@ -87,6 +87,20 @@ body whether the upgrade rolls with writes flowing or needs a write freeze, as a
 online-safe. The release notes copy that line (`docs/agents/release.md`); what a reviewer
 treats as a violation is in `docs/agents/review-standards.md`.
 
+## Headers say what the code does
+
+A header is a function's name, parameters and return type, a type's name and its fields
+or variants, a trait and its methods. It says what the code does without the comment or
+the body: `after_logical_restore()` says when; `reset_after_logical_restore() ->
+Result<RestoreReport, Error>` says what. Inline comments carry only what no header can,
+such as a constraint from outside the code; wherever a name or an extracted function can
+carry the fact, it does. Documentation comments (`///`, `//!`) document the library for
+its users and are not comments in this sense.
+
+A comment doing a name's job hides the behaviour from every call site, and reviewers
+read signatures first. What counts as a violation when reviewing is in
+`docs/agents/review-standards.md`.
+
 ## Agent skills
 
 Skills are installed, never vendored. `skills-lock.json` at the root names the ones this

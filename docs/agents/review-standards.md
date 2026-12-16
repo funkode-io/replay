@@ -55,3 +55,13 @@ tables, or the `events` log and its functions, these are violations:
   standalone `VALIDATE CONSTRAINT` takes `SHARE UPDATE EXCLUSIVE` and lets appends run,
   as 0.16.0's migration 0039 did);
 - a `docs/releases/<version>.md` whose Migration table lacks the Online-safe column.
+
+## Headers say what the code does
+
+These are violations:
+
+- a header (name, parameters, return type; a type and its fields) that needs its doc
+  comment or body to say what it does: blocking when public, a note otherwise;
+- an inline comment carrying a fact a name or an extracted function could carry: a note.
+
+`///` and `//!` are documentation, not comments: exempt.

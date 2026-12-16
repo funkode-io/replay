@@ -17,6 +17,7 @@ use uuid::Uuid;
 
 use super::advisory_keys::COMMIT_GATE_LOCK_CLASS;
 use super::build_plan::{BuildPlan, OwedEvents, PlannedAction, PlannedProjection};
+use super::logical_restore::{self as restore, RestoreReport};
 use super::projection_catch_up::{self as catch_up, Cut, ErasedPostgresProjection, Scope};
 use super::projection_retirement::{self as retirement, RetiredProjection};
 use super::stream_deletion::{self as deletion, DeletedStreams};
@@ -100,6 +101,35 @@ const DEFAULT_STREAM_LOCK_WAIT: Duration = Duration::from_secs(30);
 
 /// Environment variable overriding the stream-lock wait, in milliseconds.
 const STREAM_LOCK_WAIT_ENV_VAR: &str = "REPLAY_STREAM_LOCK_WAIT_MS";
+
+/// Begin a transaction that reads each statement as of its own start: READ COMMITTED,
+/// whatever the connection's default.
+///
+/// For a transaction that takes a lock and then reads and rewrites what it guards — a
+/// maintenance operation (a deletion, a retirement, a restore), a catch-up. Each statement
+/// must see what committed while the one before it waited: the build or catch-up a lock
+/// wait queued behind, a place or a dead letter written during it. Under a snapshot
+/// isolation level the whole transaction would read as of its first statement, from
+/// before the lock was taken, and leave those rows behind it.
+async fn begin_read_committed(
+    pool: &Pool<Postgres>,
+) -> Result<sqlx::Transaction<'static, Postgres>, sqlx::Error> {
+    let mut tx = pool.begin().await?;
+    sqlx::query("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
+        .execute(&mut *tx)
+        .await?;
+    Ok(tx)
+}
+
+/// Begin a maintenance transaction: READ COMMITTED, every lock wait bounded by `wait`.
+async fn begin_maintenance(
+    pool: &Pool<Postgres>,
+    wait: Duration,
+) -> Result<sqlx::Transaction<'static, Postgres>, sqlx::Error> {
+    let mut tx = begin_read_committed(pool).await?;
+    crate::lock_wait::bound(&mut tx, wait).await?;
+    Ok(tx)
+}
 
 /// Resolve how long this library's transactions wait for a stream row.
 ///
@@ -721,6 +751,94 @@ impl PostgresEventStoreBuilder {
         Ok(BuildPlan::new(planned))
     }
 
+    /// Reset what a logical restore carried over from another cluster: once, after
+    /// `pg_restore`, after the migrations have run and before the first append or
+    /// [`build`](Self::build).
+    ///
+    /// Transaction ids are cluster-local, and a `pg_dump`/`pg_restore` carries three things
+    /// that name the old cluster's: every event's commit stamp, every inline projection's
+    /// catch-up horizon and the applied marks above it. The new cluster's counter may not
+    /// have reached them yet, or may hand them out again; a restored stamp ahead of the
+    /// counter is invisible to the adoption snapshot and would be caught up — applied again
+    /// — once the counter reaches it
+    /// ([ADR-0032](https://github.com/funkode-io/replay/blob/main/docs/adr/0032-an-inline-projection-catches-up-on-transactions-that-did-not-apply-it.md)).
+    /// So, in one transaction, this gives every event the pre-stamp sentinel (`0`, what
+    /// events written before migration 0018 carry, ordering before every real id), clears
+    /// `caught_up_below` and `caught_up_version` on every registry row, and deletes every
+    /// applied mark. The next `build()` or catch-up adopts the restored log as it stands.
+    /// The [`RestoreReport`] says how many of each it changed. A second call before the
+    /// first `build()` or append finds nothing and reports zeros, never an error. Never
+    /// call it on a store that has been live since the restore: the statements cannot tell
+    /// the old cluster's ids from the new one's, so the live stamps and horizons would be
+    /// reset too, and an event a catch-up still owed would be adopted without being
+    /// applied.
+    ///
+    /// Policies need nothing beyond this call: no Policy row names a transaction of the old
+    /// cluster (why is in the README, under
+    /// [Rolling deploys](https://github.com/funkode-io/replay/blob/main/README.md#rolling-deploys-catching-up-on-appends-that-did-not-apply-it)).
+    /// The restamp itself is required for the bulk lane: a bulk append finds its own events
+    /// by commit stamp, so a restored stamp the new counter hands out again would queue the
+    /// old cluster's events for every bulk Policy.
+    ///
+    /// Adoption applies nothing, so a gap the backup still held is not caught up: take the
+    /// backup with writers quiesced after a [`catch_up_projections`](PostgresEventStore::catch_up_projections)
+    /// has returned, or bump each projection's version after the restore so `build()`
+    /// rebuilds it. A physical restore or a replica promotion keeps the counter and needs
+    /// nothing.
+    ///
+    /// Needs no registered projection: the registry is reset by its rows, whatever the
+    /// code registers. It takes the registry lock and every registered projection's lock,
+    /// so a `build()` or a catch-up that is running queues it rather than racing it; the
+    /// wait is bounded by [`stream_lock_wait`](Self::stream_lock_wait) and a wait that runs
+    /// out is [`Unavailable`](replay::ErrorKind::Unavailable), with nothing changed.
+    ///
+    /// Requires migration 0038. On a schema without it — a dump taken before that
+    /// migration, restored and not yet migrated — the call fails with
+    /// [`InvalidInput`](replay::ErrorKind::InvalidInput), telling the operator to run the
+    /// migrations first and call again, and changes nothing: it does not reset what it can
+    /// and skip the rest, since `build()` needs the migration anyway. A retry does not
+    /// help, which is what sets it apart from the lock wait above.
+    ///
+    /// Three set-based statements, each reporting its row count; no row is read into the
+    /// process. The restamp rewrites every event row once, which is the cost the operator
+    /// pays for the restore.
+    pub async fn reset_after_logical_restore(&self) -> Result<RestoreReport, replay::Error> {
+        const OPERATION: &str = "reset_after_logical_restore";
+        let failed = |error: sqlx::Error| crate::db_error(error).with_operation(OPERATION);
+
+        let mut tx = begin_maintenance(&self.pool, resolve_stream_lock_wait(self.stream_lock_wait))
+            .await
+            .map_err(failed)?;
+
+        if !restore::schema_has_catch_up(&mut tx)
+            .await
+            .map_err(failed)?
+        {
+            return Err(replay::Error::invalid_input(
+                "the schema is behind migration 0038, which adds the catch-up horizon and \
+                 the applied marks: run the migrations first, then call \
+                 reset_after_logical_restore() again",
+            )
+            .with_operation(OPERATION)
+            .with_context("migration", "0038"));
+        }
+
+        // The registry exclusively, then every projection in it: the order a build and a
+        // deletion take them in, so the call queues behind either rather than deadlocking.
+        catch_up::lock_every_registered(&mut tx).await?;
+
+        let events_restamped = restore::restamp_events(&mut tx).await.map_err(failed)?;
+        let projections_cleared = restore::clear_horizons(&mut tx).await.map_err(failed)?;
+        let applied_marks_dropped = restore::drop_marks(&mut tx).await.map_err(failed)?;
+        tx.commit().await.map_err(failed)?;
+
+        Ok(RestoreReport {
+            events_restamped,
+            projections_cleared,
+            applied_marks_dropped,
+        })
+    }
+
     /// Run setup for the registered projections and freeze the store.
     ///
     /// For each projection, compares the stored registry version against the code
@@ -1232,16 +1350,7 @@ impl PostgresEventStore {
         let lock_failed =
             |error| stream_lock_error(error, &named, self.stream_lock_wait, OPERATION);
 
-        let mut tx = self.pool.begin().await.map_err(crate::db_error)?;
-
-        // READ COMMITTED whatever the connection's default: each statement below must read
-        // what committed while the one before it waited, or a place or a dead letter written
-        // during a wait would survive the deletion.
-        sqlx::query("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
-            .execute(&mut *tx)
-            .await
-            .map_err(failed)?;
-        crate::lock_wait::bound(&mut tx, self.stream_lock_wait)
+        let mut tx = begin_maintenance(&self.pool, self.stream_lock_wait)
             .await
             .map_err(failed)?;
 
@@ -1345,16 +1454,7 @@ impl PostgresEventStore {
                 .with_context("projection", name.to_string())
         };
 
-        let mut tx = self.pool.begin().await.map_err(crate::db_error)?;
-
-        // READ COMMITTED whatever the connection's default: the row and the marks are read
-        // after whoever held the projection's lock committed, so a build or a catch-up the
-        // retirement waited for leaves nothing behind it.
-        sqlx::query("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
-            .execute(&mut *tx)
-            .await
-            .map_err(failed)?;
-        crate::lock_wait::bound(&mut tx, self.stream_lock_wait)
+        let mut tx = begin_maintenance(&self.pool, self.stream_lock_wait)
             .await
             .map_err(failed)?;
         retirement::lock(&mut tx, name).await.map_err(|error| {
@@ -1389,13 +1489,10 @@ impl PostgresEventStore {
         registered: &RegisteredProjection,
         wait: bool,
     ) -> Result<u64, replay::Error> {
-        let mut tx = self.pool.begin().await.map_err(crate::db_error)?;
-
-        // READ COMMITTED whatever the connection's default: the lock must be taken by a
-        // statement that fixes no snapshot the rest of the catch-up reads, so the
-        // registry row and the cut below are read after whoever held the lock committed.
-        sqlx::query("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
-            .execute(&mut *tx)
+        // READ COMMITTED, so the registry row and the cut below are read after whoever
+        // held the lock committed. Not `begin_maintenance`: its lock bound would also
+        // bound the wait for the advisory lock, which is set below for that reason.
+        let mut tx = begin_read_committed(&self.pool)
             .await
             .map_err(crate::db_error)?;
 
