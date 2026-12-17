@@ -73,31 +73,33 @@ impl Aggregate for BankAccount {
 
     async fn handle(
         &self,
-        command: Self::Command,
+        command: &Self::Command,
         services: &Self::Services,
     ) -> Result<Vec<Self::Event>, Self::Error> {
         match command {
             BankAccountCommand::OpenAccount { account_number } => {
-                if !services.validate_account_number(&account_number).await {
+                if !services.validate_account_number(account_number).await {
                     return Err(replay::Error::business_rule_violation(
                         "Invalid account number: must be at least 5 characters",
                     )
                     .with_operation("OpenAccount")
                     .with_context("account_number", account_number.clone()));
                 }
-                Ok(vec![BankAccountEvent::AccountOpened { account_number }])
+                Ok(vec![BankAccountEvent::AccountOpened {
+                    account_number: account_number.clone(),
+                }])
             }
             BankAccountCommand::Deposit { amount } => {
-                Ok(vec![BankAccountEvent::Deposited { amount }])
+                Ok(vec![BankAccountEvent::Deposited { amount: *amount }])
             }
             BankAccountCommand::Withdraw { amount } => {
-                if self.balance < amount {
+                if self.balance < *amount {
                     return Err(replay::Error::business_rule_violation("Insufficient funds")
                         .with_operation("Withdraw")
                         .with_context("amount_tried", amount));
                 }
 
-                let event = BankAccountEvent::Withdrawn { amount };
+                let event = BankAccountEvent::Withdrawn { amount: *amount };
                 Ok(vec![event])
             }
         }
@@ -119,7 +121,7 @@ async fn test_bank_account_aggregate_in_wasm() {
 
     // for each command we handle the command and apply the events to the aggregate
     for command in [open_account, deposit, withdraw] {
-        let events = aggregate.handle(command, &services).await.unwrap();
+        let events = aggregate.handle(&command, &services).await.unwrap();
         aggregate.apply_all(events);
     }
 
@@ -137,14 +139,14 @@ async fn test_service_validation_in_wasm() {
     let valid_command = BankAccountCommand::OpenAccount {
         account_number: "ACC12345".to_string(),
     };
-    let result = aggregate.handle(valid_command, &services).await;
+    let result = aggregate.handle(&valid_command, &services).await;
     assert!(result.is_ok());
 
     // Test invalid account number (too short)
     let invalid_command = BankAccountCommand::OpenAccount {
         account_number: "A12".to_string(),
     };
-    let result = aggregate.handle(invalid_command, &services).await;
+    let result = aggregate.handle(&invalid_command, &services).await;
     assert!(result.is_err());
 
     let error = result.unwrap_err();

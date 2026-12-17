@@ -152,7 +152,7 @@ define_aggregate! {
         },
         commands: {
             Ping { tag: String },
-            Import { tags: Vec<String> },
+            Import { tags: Arc<[String]> },
             Echo { tag: String },
             Refuse { reason: String },
             Flake { reason: String },
@@ -188,17 +188,18 @@ impl replay::Aggregate for Probe {
 
     async fn handle(
         &self,
-        command: Self::Command,
+        command: &Self::Command,
         _services: &Self::Services,
     ) -> Result<Vec<Self::Event>, Self::Error> {
         match command {
-            ProbeCommand::Ping { tag } => Ok(vec![ProbeEvent::Pinged { tag }]),
+            ProbeCommand::Ping { tag } => Ok(vec![ProbeEvent::Pinged { tag: tag.clone() }]),
             // One `Pinged` per tag: a bulk decision, for `execute_bulk` to append.
             ProbeCommand::Import { tags } => Ok(tags
-                .into_iter()
+                .iter()
+                .cloned()
                 .map(|tag| ProbeEvent::Pinged { tag })
                 .collect()),
-            ProbeCommand::Echo { tag } => Ok(vec![ProbeEvent::Echoed { tag }]),
+            ProbeCommand::Echo { tag } => Ok(vec![ProbeEvent::Echoed { tag: tag.clone() }]),
             // A command that always fails permanently, so a test can drive a
             // reaction into the dead-letter path on purpose. `invalid_input`
             // rather than `internal` because `internal` hides its message from
@@ -225,7 +226,7 @@ impl replay::Aggregate for Probe {
             // than blocking, because what the runner abandons is a future it is
             // awaiting.
             ProbeCommand::Sleep { millis } => {
-                tokio::time::sleep(Duration::from_millis(millis)).await;
+                tokio::time::sleep(Duration::from_millis(*millis)).await;
                 Ok(vec![ProbeEvent::Echoed {
                     tag: format!("slept-{millis}ms"),
                 }])
@@ -749,7 +750,7 @@ impl PolicyDaemonHarness {
                 &id,
                 replay::Metadata::new(serde_json::json!({ PING_MARKER_KEY: marker })),
                 ProbeCommand::Import {
-                    tags: tags.to_vec(),
+                    tags: Arc::from(tags),
                 },
                 &(),
                 None,

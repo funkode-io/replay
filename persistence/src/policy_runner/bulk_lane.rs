@@ -93,7 +93,7 @@ pub(super) async fn register(
 pub(super) trait TargetSession: Send {
     fn execute<'s>(
         &'s mut self,
-        dispatch: Dispatch,
+        dispatch: &'s mut Dispatch,
         metadata: Metadata,
     ) -> BoxFuture<'s, Result<(), replay::Error>>;
 }
@@ -114,45 +114,24 @@ where
     A: Aggregate + 'static,
     A::Error: Into<replay::Error>,
     A::StreamId: 'static,
-    A::Command: 'static,
+    A::Command: Sync + 'static,
     A::Services: Send + Sync + 'static,
 {
     fn execute<'s>(
         &'s mut self,
-        dispatch: Dispatch,
+        dispatch: &'s mut Dispatch,
         metadata: Metadata,
     ) -> BoxFuture<'s, Result<(), replay::Error>> {
         Box::pin(async move {
-            let expected_version = dispatch.expected_version();
-            let (id, command) = dispatch.into_parts::<A>().map_err(|_| {
+            let (id, command) = dispatch.parts::<A>().ok_or_else(|| {
                 replay::Error::internal("policy dispatch payload type mismatch")
                     .with_operation("policy_bulk_execute")
             })?;
 
-            // A command that names the version it expects is decided as `execute` decides
-            // it — on the stream at that version — so it is never served from the cache,
-            // and the cached instance is dropped: this command may move the stream.
-            if expected_version.is_some() {
-                self.loaded = None;
-                self.cqrs
-                    .execute::<A>(&id, metadata, command, self.services, expected_version)
-                    .await
-                    .map_err(Into::into)?;
-                return Ok(());
-            }
-
             self.cqrs
-                .execute_cached(
-                    &mut self.loaded,
-                    &id,
-                    metadata,
-                    command,
-                    self.services,
-                    expected_version,
-                )
+                .execute_policy(&mut self.loaded, id, metadata, command, self.services)
                 .await
-                .map_err(Into::into)?;
-            Ok(())
+                .map_err(Into::into)
         })
     }
 }
@@ -444,28 +423,17 @@ impl BulkDelivery<'_> {
         let dispatch_timeout = resolve_dispatch_timeout(self.policy.settings());
         let mut executed = 0;
 
-        for pending in group.commands {
+        for mut pending in group.commands {
             let (global_position, raw) = &events[pending.event];
             let identity = DispatchIdentity::of(pending.ordinal, &pending.dispatch);
-            let mut dispatch = Some(pending.dispatch);
             let mut attempt = 0;
             loop {
-                // A retry asks the reaction again for the same command: `react` is pure,
-                // so the same event yields it again, idempotency key included (ADR-0027).
-                let Some(command) = dispatch.take().or_else(|| {
-                    self.policy
-                        .react_erased(raw)
-                        .into_iter()
-                        .nth(pending.ordinal)
-                }) else {
-                    break;
-                };
                 let outcome = self
                     .execute(
                         session.as_mut(),
                         *global_position,
                         raw,
-                        command,
+                        &mut pending.dispatch,
                         dispatch_timeout,
                     )
                     .await;
@@ -566,7 +534,7 @@ impl BulkDelivery<'_> {
         session: &mut dyn TargetSession,
         global_position: i64,
         raw: &PersistedEvent<Value>,
-        dispatch: Dispatch,
+        dispatch: &mut Dispatch,
         limit: Duration,
     ) -> Result<(), CommandFailure> {
         let name = self.policy.name();

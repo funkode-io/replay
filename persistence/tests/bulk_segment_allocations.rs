@@ -153,7 +153,7 @@ impl replay::Aggregate for FatStream {
 
     async fn handle_stream(
         &self,
-        command: ImportFat,
+        command: &ImportFat,
         _services: &(),
     ) -> Result<BoxStream<'static, Result<FatEvent, replay::Error>>, replay::Error> {
         Ok(futures::stream::iter((0..command.count).map(|i| {

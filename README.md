@@ -125,11 +125,11 @@ impl Aggregate for User {
 
     async fn handle(
         &self,
-        command: Self::Command,
+        command: &Self::Command,
         _services: &Self::Services,
     ) -> replay::Result<Vec<Self::Event>> {
         match command {
-            UserCommand::Register { name } => Ok(vec![UserEvent::Registered { name }]),
+            UserCommand::Register { name } => Ok(vec![UserEvent::Registered { name: name.clone() }]),
         }
     }
 }
@@ -193,26 +193,26 @@ impl Aggregate for BankAccount {
 
     async fn handle(
         &self,
-        command: Self::Command,
+        command: &Self::Command,
         _services: &Self::Services,
     ) -> replay::Result<Vec<Self::Event>> {
         match command {
             BankAccountCommand::OpenAccount { owner } => {
-                Ok(vec![BankAccountEvent::AccountOpened { owner }])
+                Ok(vec![BankAccountEvent::AccountOpened { owner: owner.clone() }])
             }
             BankAccountCommand::Deposit { amount } => {
-                Ok(vec![BankAccountEvent::Deposited { amount }])
+                Ok(vec![BankAccountEvent::Deposited { amount: *amount }])
             }
             BankAccountCommand::Withdraw { amount } => {
-                if self.balance < amount {
+                if self.balance < *amount {
                     return Err(replay::Error::business_rule_violation("Insufficient funds")
                         .with_operation("Withdraw")
                         .with_context("amount_tried", amount));
                 }
-                Ok(vec![BankAccountEvent::Withdrawn { amount }])
+                Ok(vec![BankAccountEvent::Withdrawn { amount: *amount }])
             }
             BankAccountCommand::CloseMonth { month } => Ok(vec![BankAccountEvent::MonthlyClosed {
-                month,
+                month: *month,
                 closing_balance: self.balance,
             }]),
         }
@@ -485,6 +485,15 @@ assert_eq!(position.position().name, "Alice");
 assert_eq!(position.position().total_balance, 1_250.0); // 1000 - 250 + 500
 ```
 
+The last argument to `execute` controls optimistic locking. With `None`, Replay
+checks the version it loaded. If another writer wins, Replay reloads and runs
+the handler once more. A second race returns `Conflict`. Pass `Some(version)` to
+require that exact version without a retry.
+
+`handle` and `handle_stream` borrow `&Self::Command`. Both decisions see the
+same input without copying the command. A streaming import should reopen its
+source on each call. Policy targets require `Sync` commands.
+
 Swap `InMemoryEventStore` for `PostgresEventStore` and register
 `GlobalPositionProjection` to have the same numbers materialised inside the append
 transaction — the integration test
@@ -631,18 +640,18 @@ impl replay::Aggregate for BankAccount {
 
     async fn handle(
         &self,
-        command: Self::Command,
+        command: &Self::Command,
         _services: &Self::Services,
     ) -> replay::Result<Vec<Self::Event>> {
         match command {
             BankAccountCommand::Deposit { amount } => {
-                Ok(vec![BankAccountEvent::Deposited { amount }])
+                Ok(vec![BankAccountEvent::Deposited { amount: *amount }])
             }
             BankAccountCommand::Withdraw { amount } => {
-                if self.balance < amount {
+                if self.balance < *amount {
                     return Err(BankAccountError::InsufficientFunds);
                 }
-                Ok(vec![BankAccountEvent::Withdrawn { amount }])
+                Ok(vec![BankAccountEvent::Withdrawn { amount: *amount }])
             }
         }
     }
@@ -800,23 +809,23 @@ impl Aggregate for BankAccount {
 
     async fn handle(
         &self,
-        command: Self::Command,
+        command: &Self::Command,
         services: &Self::Services,
     ) -> replay::Result<Vec<Self::Event>> {
         match command {
             BankAccountCommand::OpenAccount { account_number } => {
                 // Use the service to validate
-                if !services.validate_account_number(&account_number) {
+                if !services.validate_account_number(account_number) {
                     return Err(replay::Error::business_rule_violation(
                         "Invalid account number: must be at least 5 characters"
                     )
                     .with_operation("OpenAccount")
                     .with_context("account_number", account_number));
                 }
-                Ok(vec![BankAccountEvent::AccountOpened { account_number }])
+                Ok(vec![BankAccountEvent::AccountOpened { account_number: account_number.clone() }])
             }
             BankAccountCommand::Deposit { amount } => {
-                Ok(vec![BankAccountEvent::Deposited { amount }])
+                Ok(vec![BankAccountEvent::Deposited { amount: *amount }])
             }
         }
     }
@@ -835,14 +844,14 @@ async fn main() {
     let cmd = BankAccountCommand::OpenAccount {
         account_number: "12345".to_string(),
     };
-    let events = account.handle(cmd, &services).await.unwrap();
+    let events = account.handle(&cmd, &services).await.unwrap();
     println!("Account opened successfully");
     
     // Invalid account number (too short)
     let cmd = BankAccountCommand::OpenAccount {
         account_number: "123".to_string(),
     };
-    let result = account.handle(cmd, &services).await;
+    let result = account.handle(&cmd, &services).await;
     assert!(result.is_err());
     println!("Validation failed as expected");
 }
@@ -946,18 +955,18 @@ impl Aggregate for BankAccount {
 
     async fn handle(
         &self,
-        command: Self::Command,
+        command: &Self::Command,
         services: &Self::Services,
     ) -> replay::Result<Vec<Self::Event>> {
         match command {
             BankAccountCommand::OpenAccount { account_number } => {
                 // Await the async service call
-                if !services.validate_account_number(&account_number).await {
+                if !services.validate_account_number(account_number).await {
                     return Err(replay::Error::business_rule_violation(
                         "Invalid account number"
                     ));
                 }
-                Ok(vec![BankAccountEvent::AccountOpened { account_number }])
+                Ok(vec![BankAccountEvent::AccountOpened { account_number: account_number.clone() }])
             }
         }
     }
@@ -2815,7 +2824,10 @@ issuing commands**. It is the event-sourcing equivalent of a process manager or
 saga: given an event it returns zero or more [`Dispatch`]es — commands the runner
 executes against aggregates. No read model is derived; side effects happen through
 the aggregate write path so causation, idempotency, and optimistic locking are all
-inherited for free.
+inherited for free. On either lane, a conflict retries only the affected
+dispatch within the existing four attempts. Each attempt has its own timeout.
+Committed siblings stand and `react` runs once for these retries ([ADR-0037](docs/adr/0037-append-at-the-hydrated-stream-version.md),
+[concurrency tests](persistence/tests/it/policy_bulk_lane.rs)).
 
 The `Policy` trait lives in **`es-replay`**, the core crate: a rule is domain
 vocabulary, so declaring one needs neither `Cqrs` nor a store
@@ -3259,12 +3271,12 @@ impl Aggregate for Import {
     type Error = ImportError;
     type Services = ImportFiles;
 
-    async fn handle(&self, cmd: ImportCommand, svc: &ImportFiles)
+    async fn handle(&self, cmd: &ImportCommand, svc: &ImportFiles)
         -> Result<Vec<ImportEvent>, ImportError>
     {
         match cmd {
             ImportCommand::ProcessFile { file } => {
-                let rows = svc.parse(&file).await?;        // all 12k rows in memory
+                let rows = svc.parse(file).await?;        // all 12k rows in memory
                 Ok(rows.into_iter().map(|row| ImportEvent::RecordAccepted { row }).collect())
             }
             // …
@@ -3294,12 +3306,12 @@ registration. Their `react` does not change.
 ```rust,ignore
 impl Aggregate for Import {
     // …
-    async fn handle_stream(&self, cmd: ImportCommand, svc: &ImportFiles)
+    async fn handle_stream(&self, cmd: &ImportCommand, svc: &ImportFiles)
         -> Result<BoxStream<'static, Result<ImportEvent, ImportError>>, ImportError>
     {
         match cmd {
             ImportCommand::ProcessFile { file } => Ok(svc
-                .rows(&file)                                     // a stream, never a Vec
+                .rows(file)                                     // a stream, never a Vec
                 .map_ok(|row| ImportEvent::RecordAccepted { row })
                 .boxed()),
             // `handle` still serves the online commands, such as `Complete`.
@@ -3360,8 +3372,8 @@ The rules:
   returned. The segments before it stay committed with their work queued, as if the
   domain had issued them as separate commands. The aggregate is the checkpoint: its
   stream holds the committed prefix, so `handle_stream` decides where a rerun resumes.
-  The expected version is checked before the first segment only, and another writer
-  may append to the stream between segments.
+  Each segment checks the version left by the preceding commit. A competing write
+  between segments returns `Conflict` and leaves the committed prefix intact.
 - **External facts stay in tables.** The bulk lane is for decisions. A supplier's rows,
   a file's contents or another system's prices are input the domain reads when it
   decides, not events (see [Events record facts, not state](#events-record-facts-not-state)).
@@ -3561,7 +3573,7 @@ When a dispatch fails the runner classifies the error and responds accordingly:
 |----------------|-----------|--------|
 | **Business-rule violation** | `ErrorKind::BusinessRuleViolation` | Advance cursor immediately — the event is correct, the domain logic rejected the command. No retry, no dead-letter. |
 | **Retryable** | `Unavailable`, `RateLimited`, `Conflict`, or a dispatch that exceeded its timeout | Exponential back-off, `MAX_DISPATCH_RETRIES` (3) retries after the first attempt — four in all. |
-| **Busy** | `ErrorKind::Busy` — a [command middleware](#command-middleware) answered not now | **Hold**: retry after a back-off doubling from 100 ms to 5 s, for as long as it stays busy, outside the retry budget and never dead-lettered; the first other answer is settled by this table with a fresh budget ([A busy command in a Policy](#a-busy-command-in-a-policy)). |
+| **Busy** | `ErrorKind::Busy` from a handler or [command middleware](#command-middleware) | **Hold**: retry after a back-off doubling from 100 ms to 5 s, for as long as it stays busy, outside the retry budget and never dead-lettered; the first other answer is settled by this table with a fresh budget ([A busy command in a Policy](#a-busy-command-in-a-policy)). |
 | **Permanent** | All other errors, or retries exhausted | Write to `policy_dead_letters`, advance cursor. The policy keeps running. |
 | **Timeout** | The dispatch was still running when its `dispatch_timeout` expired | Abandon it, log at `warn` with the elapsed time, retry; on exhaustion write `error_kind = 'Timeout'` and advance cursor. |
 | **Panic** | The reaction (or a command it dispatched) panicked | Write to `policy_dead_letters` with `error_kind = 'Panic'` and the panic's message, log at `error`, advance cursor. Never retried — a reaction that panicked panics again ([ADR-0016](docs/adr/0016-panicking-reaction-parked-as-a-permanent-failure.md)). |

@@ -1,7 +1,7 @@
 use std::future::Future;
 
 use futures::stream;
-use futures::TryStream;
+use futures::{TryStream, TryStreamExt};
 
 use replay::{Compactable, Event};
 use urn::Urn;
@@ -10,6 +10,12 @@ use super::{AggregateVersion, PersistedEvent};
 use crate::Next;
 
 pub trait EventSink<E: Event>: Send {
+    /// The last event already folded by this sink. For a versioned append the store
+    /// verifies this identity too, since a rewrite can reuse a version number.
+    fn expected_head_id(&self) -> Option<uuid::Uuid> {
+        None
+    }
+
     fn on_event(&mut self, event: &PersistedEvent<E>);
 }
 
@@ -84,8 +90,39 @@ impl CommitGate for OpenGate {
     }
 }
 
+/// The last live event. Its id distinguishes equal versions across a rewrite or recreation.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct StreamHead {
+    pub version: i64,
+    pub event: Option<uuid::Uuid>,
+}
+
+impl StreamHead {
+    pub(crate) fn of<E>(event: &PersistedEvent<E>) -> Self {
+        Self {
+            version: event.version,
+            event: Some(event.id),
+        }
+    }
+}
+
 pub trait EventStore: Send + Sync {
+    /// The current live head, or version zero and no event for an empty stream.
+    fn stream_head<S: replay::EventStream>(
+        &self,
+        id: &S::StreamId,
+    ) -> impl Future<Output = Result<StreamHead, replay::Error>> + Send {
+        self.stream_events_by_stream_id::<S>(id, AggregateVersion::Latest, None, None)
+            .try_fold(StreamHead::default(), |_, event| {
+                std::future::ready(Ok(StreamHead::of(&event)))
+            })
+    }
+
     /// Append the events `domain_events` yields to `stream_id`, all or nothing.
+    ///
+    /// With an expected version, compare both the version and any
+    /// [head id](EventSink::expected_head_id) under the write lock. Return
+    /// [`crate::concurrency_error`] on a mismatch.
     ///
     /// `sink` sees each event as it is appended. `gate` is the append's [`CommitGate`]: the
     /// store asks it once, after every event and every inline projection write is in

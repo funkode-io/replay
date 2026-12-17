@@ -16,18 +16,9 @@ type ErasedPair = Box<dyn Any>;
 
 /// A command a [`Policy`](crate::Policy) wants executed against an aggregate.
 ///
-/// `Dispatch` is an *erased descriptor*: it remembers which aggregate type the
-/// command targets ([`TypeId`]) and carries the `(StreamId, Command)` pair as an
-/// opaque [`Any`] payload. A runner — which registered the
-/// concrete aggregate — recovers the pair through [`Dispatch::into_parts`] and
-/// executes it. It is not parameterised by target, so one reaction can address
-/// several aggregate types; it names no store or runtime type, so it stays
-/// WASM-ready.
-///
-/// It also carries, in the open, the identity a parked [dead letter] is read by:
-/// the target stream's URN and the command's type name. A caller that knows the
-/// target aggregate type recovers the pair itself through [`Dispatch::parts`],
-/// which is what lets a `react` implementation be unit-tested.
+/// A reaction can target multiple aggregate types. The runner uses [`Dispatch::target`]
+/// to select the executor, then [`Dispatch::parts`] to borrow the same stream ID and
+/// command on each attempt. A [dead letter] records the target URN and command name.
 ///
 /// [dead letter]: https://github.com/funkode-io/replay/blob/main/CONTEXT.md#dead-letter
 pub struct Dispatch {
@@ -36,7 +27,6 @@ pub struct Dispatch {
     target_stream_id: Urn,
     command_name: &'static str,
     payload: ErasedPair,
-    expected_version: Option<i64>,
     metadata: Option<Metadata>,
 }
 
@@ -61,7 +51,6 @@ impl Dispatch {
             target_stream_id: id.clone().into(),
             command_name: std::any::type_name::<A::Command>(),
             payload: Box::new((id, command)),
-            expected_version: None,
             metadata: None,
         }
     }
@@ -125,11 +114,7 @@ impl Dispatch {
 
     /// Takes the `(StreamId, Command)` pair out of this dispatch, when it targets `A`.
     ///
-    /// The consuming counterpart to [`parts`](Self::parts), for an executor that
-    /// *runs* the command rather than asserting on it: the pair is moved, not cloned,
-    /// so `Command` needs no `Clone`. A dispatch to another aggregate is handed back
-    /// unchanged, since the caller has no other way to recover it — which is also why
-    /// the `Err` variant is the whole dispatch rather than a small error.
+    /// Returns the original dispatch if the target differs.
     #[allow(clippy::result_large_err)]
     pub fn into_parts<A>(self) -> Result<(A::StreamId, A::Command), Self>
     where
@@ -146,7 +131,6 @@ impl Dispatch {
             target_stream_id,
             command_name,
             payload,
-            expected_version,
             metadata,
         } = self;
         match payload.downcast::<(A::StreamId, A::Command)>() {
@@ -157,15 +141,9 @@ impl Dispatch {
                 target_stream_id,
                 command_name,
                 payload,
-                expected_version,
                 metadata,
             }),
         }
-    }
-
-    /// The optimistic-concurrency version the command is to be executed under.
-    pub fn expected_version(&self) -> Option<i64> {
-        self.expected_version
     }
 
     /// The user-defined metadata attached by [`Dispatch::with_metadata`], before
@@ -183,7 +161,6 @@ impl fmt::Debug for Dispatch {
             .field("aggregate", &self.aggregate_name)
             .field("command", &self.command_name)
             .field("target_stream_id", &self.target_stream_id.to_string())
-            .field("expected_version", &self.expected_version)
             .finish_non_exhaustive()
     }
 }
@@ -258,7 +235,7 @@ mod tests {
 
         async fn handle(
             &self,
-            _command: Self::Command,
+            _command: &Self::Command,
             _services: &Self::Services,
         ) -> Result<Vec<Self::Event>, Self::Error> {
             Ok(vec![])
@@ -300,7 +277,7 @@ mod tests {
 
         async fn handle(
             &self,
-            _command: Self::Command,
+            _command: &Self::Command,
             _services: &Self::Services,
         ) -> Result<Vec<Self::Event>, Self::Error> {
             Ok(vec![])
@@ -323,7 +300,6 @@ mod tests {
 
         assert_eq!(recovered_id, &account());
         assert_eq!(command, "freeze");
-        assert_eq!(dispatch.expected_version(), None);
         assert!(dispatch.metadata().is_none());
     }
 
@@ -392,7 +368,6 @@ mod tests {
         assert!(rendered.contains("Account"), "{rendered}");
         assert!(rendered.contains("String"), "{rendered}");
         assert!(rendered.contains("urn:account:42"), "{rendered}");
-        assert!(rendered.contains("expected_version"), "{rendered}");
         assert!(
             !rendered.contains("freeze"),
             "the payload must not be printed: {rendered}"

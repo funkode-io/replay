@@ -471,7 +471,7 @@ mod tests {
 
         async fn handle(
             &self,
-            command: Self::Command,
+            command: &Self::Command,
             services: &Self::Services,
         ) -> Result<Vec<Self::Event>, Self::Error> {
             services.0.store(true, Ordering::SeqCst);
@@ -1155,6 +1155,50 @@ mod tests {
         }
     }
 
+    struct ConflictingProjection;
+
+    impl crate::InlineProjection for ConflictingProjection {
+        type Exec = ();
+        type Event = CounterEvent;
+
+        fn name(&self) -> &str {
+            "conflicting"
+        }
+        fn version(&self) -> i32 {
+            1
+        }
+        async fn init(&mut self, _: &mut ()) -> replay::Result<()> {
+            Ok(())
+        }
+
+        async fn handle(
+            &mut self,
+            _: &mut (),
+            _: &[PersistedEvent<CounterEvent>],
+        ) -> replay::Result<()> {
+            let other = UrnBuilder::new("counter", "other").build().unwrap();
+            Err(crate::concurrency_error(other, 1, 2))
+        }
+    }
+
+    #[tokio::test]
+    async fn an_in_memory_projection_conflict_never_replays_a_published_command() {
+        let cqrs = Cqrs::new(InMemoryEventStore::new().register_projection(ConflictingProjection));
+        let error = cqrs
+            .execute::<Counter>(
+                &counter(),
+                Metadata::default(),
+                Add(1),
+                &Handled::default(),
+                None,
+            )
+            .await
+            .err()
+            .expect("the projection failed");
+        assert_eq!(error.kind(), ErrorKind::Conflict);
+        assert_eq!(appended(&cqrs).await.len(), 1);
+    }
+
     #[tokio::test]
     async fn a_busy_before_commit_rolls_the_append_back() {
         let log = Log::default();
@@ -1400,6 +1444,89 @@ mod tests {
             .await
             .unwrap();
         assert!(events.is_empty());
+    }
+
+    struct CompetingWriter {
+        store: Arc<InMemoryEventStore>,
+        remaining: std::sync::atomic::AtomicUsize,
+    }
+
+    impl CommandMiddleware for CompetingWriter {
+        fn before_commit<'a>(&'a self, _: &'a CommandContext) -> BoxFuture<'a, Next> {
+            Box::pin(async move {
+                if self
+                    .remaining
+                    .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+                    .is_ok()
+                {
+                    self.store
+                        .store_events::<Counter>(
+                            &counter(),
+                            Counter::stream_type(),
+                            Metadata::default(),
+                            &[CounterEvent::Added { amount: 10 }],
+                            None,
+                        )
+                        .await
+                        .unwrap();
+                }
+                Next::Continue
+            })
+        }
+    }
+
+    fn contested_counter(writes: usize) -> Cqrs<InMemoryEventStore> {
+        let cqrs = Cqrs::new(InMemoryEventStore::new());
+        let store = Arc::clone(cqrs.store());
+        cqrs.with_middleware(CompetingWriter {
+            store,
+            remaining: writes.into(),
+        })
+    }
+
+    #[tokio::test]
+    async fn a_race_at_publish_discards_the_staged_state_and_retries_once() {
+        let log = Log::default();
+        let cqrs =
+            contested_counter(1).with_middleware(answering("before", &log, || Next::Continue));
+        let result = cqrs
+            .execute::<Counter>(
+                &counter(),
+                Metadata::default(),
+                Add(2),
+                &Handled::default(),
+                None,
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(result.total, 12);
+        assert_eq!(appended(&cqrs).await.len(), 2);
+        assert_eq!(ran(&log), ["before"]);
+    }
+
+    #[tokio::test]
+    async fn contention_exhausts_one_retry_and_an_explicit_version_never_retries() {
+        for (expected, competing_writes) in [(None, 2), (Some(0), 1)] {
+            let cqrs = contested_counter(3);
+            let error = cqrs
+                .execute::<Counter>(
+                    &counter(),
+                    Metadata::default(),
+                    Add(2),
+                    &Handled::default(),
+                    expected,
+                )
+                .await
+                .err()
+                .expect("the caller sees the conflict");
+            assert_eq!(error.kind(), ErrorKind::Conflict);
+            let events = appended(&cqrs).await;
+            assert_eq!(events.len(), competing_writes);
+            assert!(events
+                .iter()
+                .all(|e| e.data == CounterEvent::Added { amount: 10 }));
+        }
     }
 
     #[tokio::test]

@@ -6,7 +6,9 @@ use replay::{Aggregate, Event};
 use urn::Urn;
 
 use super::{AggregateVersion, CompactionOutcome, EventStore, PersistedEvent, PostgresEventStore};
-use crate::{CommandContext, CommandContextMut, CommandMiddleware, CommitGate, Next, Outcome};
+use crate::{
+    CommandContext, CommandContextMut, CommandMiddleware, CommitGate, Next, Outcome, StreamHead,
+};
 
 /// An aggregate kept between commands, and the head of its stream its state is at.
 pub(crate) struct Loaded<A> {
@@ -14,16 +16,120 @@ pub(crate) struct Loaded<A> {
     head: StreamHead,
 }
 
-/// Where a stream's head is, as `streams` records it, and which event holds it.
-/// `stream_seq` never goes back, a compaction included, and the head event's id is never
-/// reused, a stream deleted and recreated to the same counts included — so two equal
-/// heads mean nobody wrote in between. `version` is what the append's
-/// optimistic-concurrency check compares.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
-struct StreamHead {
-    version: i64,
-    stream_seq: i64,
-    event: Option<uuid::Uuid>,
+impl<A: Aggregate> crate::EventSink<A::Event> for &mut Loaded<A> {
+    fn expected_head_id(&self) -> Option<uuid::Uuid> {
+        self.head.event
+    }
+
+    fn on_event(&mut self, event: &PersistedEvent<A::Event>) {
+        self.head = StreamHead::of(event);
+        self.aggregate.apply(event.data.clone());
+    }
+}
+
+enum Append<'a, ES> {
+    Online(&'a ES),
+    Bulk(&'a PostgresEventStore),
+}
+
+enum Execution {
+    Direct(Option<i64>),
+    Policy,
+}
+
+enum Attempt<E> {
+    Committed,
+    NoWrite(Result<(), E>),
+    Stale(replay::Error),
+}
+
+fn is_business_refusal(error: &(dyn std::error::Error + 'static)) -> bool {
+    let mut cause = Some(error);
+    while let Some(error) = cause {
+        if let Some(error) = error.downcast_ref::<replay::Error>() {
+            return error.kind() == replay::ErrorKind::BusinessRuleViolation;
+        }
+        cause = error.source();
+    }
+    false
+}
+
+impl<ES: EventStore> Append<'_, ES> {
+    async fn decide_and_append<A: Aggregate>(
+        &self,
+        id: &A::StreamId,
+        loaded: &mut Loaded<A>,
+        command: &A::Command,
+        services: &A::Services,
+        metadata: replay::Metadata,
+        gate: &MiddlewareGate,
+    ) -> Result<Attempt<A::Error>, A::Error>
+    where
+        A::Event: 'static,
+        A::Error: 'static,
+    {
+        let events = match loaded.aggregate.handle_stream(command, services).await {
+            Ok(events) => events,
+            Err(error) => return Ok(Attempt::NoWrite(Err(error))),
+        };
+        let mut producer_error = None;
+        let events = events.map_err(|error| {
+            producer_error = Some(error);
+            replay::Error::internal("aggregate event producer failed")
+        });
+
+        let head = loaded.head;
+        let expected = Some(head.version);
+        let result = match self {
+            Self::Online(store) => {
+                store
+                    .store_events_stream::<A, _, _, _>(
+                        id,
+                        A::stream_type(),
+                        metadata,
+                        events,
+                        expected,
+                        &mut *loaded,
+                        gate.clone(),
+                    )
+                    .await
+            }
+            Self::Bulk(store) => {
+                store
+                    .store_bulk_events_stream::<A, _, _, _>(
+                        id,
+                        A::stream_type(),
+                        metadata,
+                        events,
+                        expected,
+                        &mut *loaded,
+                        gate.clone(),
+                    )
+                    .await
+            }
+        };
+
+        let staged = head != loaded.head;
+        let may_have_committed_segments = staged && matches!(self, Self::Bulk(_));
+        if let Some(error) = producer_error {
+            if may_have_committed_segments {
+                return Err(error);
+            }
+            return Ok(Attempt::NoWrite(Err(error)));
+        }
+        match result {
+            Ok(()) if staged => Ok(Attempt::Committed),
+            Ok(()) => Ok(Attempt::NoWrite(Ok(()))),
+            Err(error)
+                if gate.stopped.load(std::sync::atomic::Ordering::SeqCst)
+                    || may_have_committed_segments =>
+            {
+                Err(error.into())
+            }
+            Err(error) if crate::error::is_version_conflict(&error) => Ok(Attempt::Stale(error)),
+            Err(error) => Err(error.into()),
+        }
+    }
 }
 
 /// The commit gate `Cqrs` hands every append it makes for a command: each middleware's
@@ -162,20 +268,33 @@ impl<ES: EventStore> Cqrs<ES> {
         at_stream_version: Option<i64>,
         at_timestamp: Option<chrono::DateTime<chrono::Utc>>,
     ) -> Result<A, A::Error> {
-        let events = self
-            .store
-            .stream_events_by_stream_id::<A>(id, aggregate_version, at_stream_version, at_timestamp)
-            .map_err(A::Error::from);
+        Ok(self
+            .load::<A>(id, aggregate_version, at_stream_version, at_timestamp)
+            .await?
+            .aggregate)
+    }
 
-        let mut stream = A::with_id(id.clone());
-
-        futures::pin_mut!(events);
-
+    async fn load<A: Aggregate>(
+        &self,
+        id: &A::StreamId,
+        aggregate_version: AggregateVersion,
+        at_stream_version: Option<i64>,
+        at_timestamp: Option<chrono::DateTime<chrono::Utc>>,
+    ) -> Result<Loaded<A>, A::Error> {
+        let events = self.store.stream_events_by_stream_id::<A>(
+            id,
+            aggregate_version,
+            at_stream_version,
+            at_timestamp,
+        );
+        let mut aggregate = A::with_id(id.clone());
+        let mut head = StreamHead::default();
+        let mut events = std::pin::pin!(events.into_stream());
         while let Some(event) = events.try_next().await? {
-            stream.apply(event.into_data());
+            head = StreamHead::of(&event);
+            aggregate.apply(event.into_data());
         }
-
-        Ok(stream)
+        Ok(Loaded { aggregate, head })
     }
 
     /// Reconstruct an aggregate at its latest state.
@@ -199,6 +318,10 @@ impl<ES: EventStore> Cqrs<ES> {
     }
 
     /// Run `command` against the aggregate at `id` and append the events it produces.
+    ///
+    /// With `None`, a concurrent write triggers one fresh load and a second decision.
+    /// `Some(version)` requires that exact head and never retries. Both decisions
+    /// borrow the same command. A streaming handler must reopen its input per decision.
     ///
     /// Each registered [command middleware](Self::with_middleware) runs its `before`
     /// first, in registration order. The first that does not answer
@@ -231,10 +354,45 @@ impl<ES: EventStore> Cqrs<ES> {
         A::Event: 'static,
         A::Error: 'static,
     {
-        self.through_middleware::<A, _, _, _>(id, metadata, |metadata, gate| {
-            self.run::<A>(id, metadata, command, services, expected_version, gate)
-        })
+        self.execute_loaded::<A>(
+            id,
+            metadata,
+            &command,
+            services,
+            Execution::Direct(expected_version),
+            None,
+            Append::Online(&self.store),
+        )
         .await
+        .map(|loaded| loaded.aggregate)
+    }
+
+    pub(crate) async fn execute_policy<A: Aggregate>(
+        &self,
+        cached: &mut Option<Loaded<A>>,
+        id: &A::StreamId,
+        metadata: replay::Metadata,
+        command: &A::Command,
+        services: &A::Services,
+    ) -> Result<(), A::Error>
+    where
+        A::Event: 'static,
+        A::Error: 'static,
+    {
+        let previous = cached.take();
+        let loaded = self
+            .execute_loaded::<A>(
+                id,
+                metadata,
+                command,
+                services,
+                Execution::Policy,
+                previous,
+                Append::Online(&self.store),
+            )
+            .await?;
+        *cached = Some(loaded);
+        Ok(())
     }
 
     /// Pass a command through the middleware chain around `command`, which does the
@@ -310,95 +468,76 @@ impl<ES: EventStore> Cqrs<ES> {
         result
     }
 
-    /// Load the aggregate, handle `command` and append what it produces behind `gate`:
-    /// what [`execute`](Self::execute) runs once every `before` continued.
-    async fn run<A: Aggregate>(
+    #[allow(clippy::too_many_arguments)]
+    async fn execute_loaded<A: Aggregate>(
         &self,
         id: &A::StreamId,
         metadata: replay::Metadata,
-        command: A::Command,
+        command: &A::Command,
         services: &A::Services,
-        expected_version: Option<i64>,
-        gate: MiddlewareGate,
-    ) -> Result<A, A::Error>
+        execution: Execution,
+        cached: Option<Loaded<A>>,
+        append: Append<'_, ES>,
+    ) -> Result<Loaded<A>, A::Error>
     where
         A::Event: 'static,
         A::Error: 'static,
     {
-        // Always load the latest (current) event stream for command handling.
-        let mut aggregate = self
-            .fetch_aggregate_at::<A>(id, AggregateVersion::Latest, expected_version, None)
-            .await?;
+        self.through_middleware::<A, _, _, _>(id, metadata, |metadata, gate| async move {
+            let mut loaded = match cached {
+                Some(loaded)
+                    if loaded.aggregate.get_id() == id
+                        && self.store.stream_head::<A>(id).await? == loaded.head =>
+                {
+                    loaded
+                }
+                _ => {
+                    self.load::<A>(id, AggregateVersion::Latest, None, None)
+                        .await?
+                }
+            };
+            if let Execution::Direct(Some(expected)) = execution {
+                if loaded.head.version != expected {
+                    return Err(crate::concurrency_error(
+                        id.clone().into(),
+                        expected,
+                        loaded.head.version,
+                    )
+                    .into());
+                }
+            }
 
-        self.handle_and_append::<A>(
-            &mut aggregate,
-            metadata,
-            command,
-            services,
-            expected_version,
-            gate,
-            &mut false,
-        )
-        .await?;
-
-        Ok(aggregate)
-    }
-
-    /// Handle `command` on the loaded `aggregate` and append what it produces behind
-    /// `gate`, folding each persisted event back into it. `wrote` turns true once the
-    /// first event is written, whether or not the append then commits.
-    #[allow(clippy::too_many_arguments)]
-    async fn handle_and_append<A: Aggregate>(
-        &self,
-        aggregate: &mut A,
-        metadata: replay::Metadata,
-        command: A::Command,
-        services: &A::Services,
-        expected_version: Option<i64>,
-        gate: MiddlewareGate,
-        wrote: &mut bool,
-    ) -> Result<Option<(i64, i64, uuid::Uuid)>, A::Error>
-    where
-        A::Event: 'static,
-        A::Error: 'static,
-    {
-        let id = aggregate.get_id().clone();
-        let stream_type = A::stream_type();
-        // The stream version of the last event appended and how many were, for a caller
-        // that keeps the aggregate and appends against it again.
-        let mut appended: Option<(i64, i64, uuid::Uuid)> = None;
-
-        // Stream-first: the producer yields events lazily and owns its data — it does not
-        // borrow the aggregate — so once it is built the borrow on `&aggregate` is released
-        // and we can fold each persisted event back into the same aggregate as it streams
-        // into the store (apply-as-you-stream). Events are never buffered in a `Vec`.
-        //
-        // A producer error is fatal and rolls back the whole append; it is surfaced to the
-        // store as a `replay::Error` so the streaming contract (`Error = replay::Error`) holds.
-        let event_stream = aggregate
-            .handle_stream(command, services)
-            .await?
-            .map_err(|e| replay::Error::internal("aggregate event producer failed").with_source(e));
-
-        self.store
-            .store_events_stream::<A, _, _, _>(
-                &id,
-                stream_type,
-                metadata,
-                event_stream,
-                expected_version,
-                |event: &PersistedEvent<A::Event>| {
-                    *wrote = true;
-                    let count = appended.map_or(1, |(_, n, _)| n + 1);
-                    appended = Some((event.version, count, event.id));
-                    aggregate.apply(event.data.clone())
-                },
-                gate,
-            )
-            .await
-            .map_err(A::Error::from)?;
-
-        Ok(appended)
+            let mut retry = matches!(execution, Execution::Direct(None));
+            loop {
+                let head = loaded.head;
+                let attempt = append
+                    .decide_and_append(id, &mut loaded, command, services, metadata.clone(), &gate)
+                    .await?;
+                let conflict = match attempt {
+                    Attempt::Committed => return Ok(loaded),
+                    Attempt::Stale(error) => error,
+                    Attempt::NoWrite(Err(error)) if !is_business_refusal(&error) => {
+                        return Err(error)
+                    }
+                    Attempt::NoWrite(decision) => {
+                        let now = self.store.stream_head::<A>(id).await?;
+                        if now == head {
+                            decision?;
+                            return Ok(loaded);
+                        }
+                        crate::concurrency_error(id.clone().into(), head.version, now.version)
+                    }
+                };
+                if !retry {
+                    return Err(conflict.into());
+                }
+                retry = false;
+                loaded = self
+                    .load::<A>(id, AggregateVersion::Latest, None, None)
+                    .await?;
+            }
+        })
+        .await
     }
 
     /// Compact the event stream for an aggregate.
@@ -420,7 +559,12 @@ impl<ES: EventStore> Cqrs<ES> {
     where
         A: replay::Aggregate + replay::Compactable + Sync,
     {
-        self.store.compact(aggregate, metadata).await
+        match self.store.compact(aggregate, metadata.clone()).await {
+            Err(error) if crate::error::is_version_conflict(&error) => {
+                self.store.compact(aggregate, metadata).await
+            }
+            outcome => outcome,
+        }
     }
 
     /// Whether `id`'s stream has changed since it was last compacted.
@@ -575,9 +719,9 @@ impl Cqrs<PostgresEventStore> {
     /// with their work queued, which is the outcome the domain would have had issuing them
     /// as separate commands. A rerun must therefore be idempotent at the command, as any
     /// command must; and if consumers need to know a bulk is complete, the aggregate
-    /// records that with an ordinary event once this returns. The expected version is
-    /// checked against the stream's head before the first segment only: another writer
-    /// may append to the stream between segments.
+    /// records that with an ordinary event once this returns. Each segment checks the
+    /// version left by its predecessor. A conflict after the first commit returns
+    /// immediately so the committed prefix is never replayed.
     ///
     /// A Policy registered after a segment commits never receives that segment.
     pub async fn execute_bulk<A: Aggregate>(
@@ -592,165 +736,16 @@ impl Cqrs<PostgresEventStore> {
         A::Event: 'static,
         A::Error: 'static,
     {
-        self.through_middleware::<A, _, _, _>(id, metadata, |metadata, gate| async move {
-            let mut aggregate = self
-                .fetch_aggregate_at::<A>(id, AggregateVersion::Latest, expected_version, None)
-                .await?;
-            let stream_type = A::stream_type();
-
-            // As in `handle_and_append`: the producer owns its data, so each persisted
-            // event is folded back into the aggregate as it streams into the store.
-            let event_stream = aggregate
-                .handle_stream(command, services)
-                .await?
-                .map_err(|e| {
-                    replay::Error::internal("aggregate event producer failed").with_source(e)
-                });
-
-            self.store
-                .store_bulk_events_stream::<A, _, _, _>(
-                    id,
-                    stream_type,
-                    metadata,
-                    event_stream,
-                    expected_version,
-                    |event: &PersistedEvent<A::Event>| aggregate.apply(event.data.clone()),
-                    gate,
-                )
-                .await
-                .map_err(A::Error::from)?;
-
-            Ok(aggregate)
-        })
-        .await
-    }
-
-    /// Run `command` against the aggregate at `id`, reusing the instance in `cached`
-    /// when it is that aggregate and its stream has not moved, and leave the aggregate
-    /// there once the command commits: [`execute`](Self::execute) with the load shared
-    /// across commands.
-    ///
-    /// What lets the bulk lane's worker dispatch every command a batch aims at one
-    /// stream with one load of its aggregate (ADR-0034). The load happens inside the
-    /// middleware chain, as in `execute`, so a middleware that stops the command stops
-    /// the load too.
-    ///
-    /// A cached instance is reused only while the stream's head is the one it was loaded
-    /// or last appended at — compared by `stream_seq`, which a compaction does not reset,
-    /// and by the head event, which a recreated stream does not share — checked before
-    /// the handler decides. A write landing after that check cannot pass either: an
-    /// append is made against the cached `version`, unless the command names its own,
-    /// and fails as a `Conflict`; an outcome that appends nothing, a refusal included, is
-    /// checked against the head again and becomes a `Conflict` if it moved. A `Conflict`
-    /// is retried on a fresh load. On any failure `cached` is left empty, because the
-    /// instance may hold events whose append rolled back.
-    pub(crate) async fn execute_cached<A: Aggregate>(
-        &self,
-        cached: &mut Option<Loaded<A>>,
-        id: &A::StreamId,
-        metadata: replay::Metadata,
-        command: A::Command,
-        services: &A::Services,
-        expected_version: Option<i64>,
-    ) -> Result<(), A::Error>
-    where
-        A::Event: 'static,
-        A::Error: 'static,
-    {
-        let reused = cached
-            .take()
-            .filter(|loaded| loaded.aggregate.get_id() == id);
-        self.through_middleware::<A, _, _, _>(id, metadata, |metadata, gate| async move {
-            let mut loaded = match reused {
-                Some(loaded) if self.head_of::<A>(id).await? == loaded.head => loaded,
-                _ => self.fetch_loaded::<A>(id).await?,
-            };
-            let expected = expected_version.or(Some(loaded.head.version));
-            let gate_stopped = Arc::clone(&gate.stopped);
-            let mut wrote = false;
-            let appended = self
-                .handle_and_append::<A>(
-                    &mut loaded.aggregate,
-                    metadata,
-                    command,
-                    services,
-                    expected,
-                    gate,
-                    &mut wrote,
-                )
-                .await;
-            // A decision that wrote nothing — a refusal, a no-op, a handler's failure — met
-            // no version check, so it is only as good as the state it was decided on. Read
-            // the head again: a stream that moved while the handler decided makes the
-            // outcome a `Conflict`, and the caller retries on a fresh load. A decision that
-            // wrote was checked at its first event; and a commit gate that stopped the
-            // command has the last word, so a `Busy` there stays `Busy`.
-            let stopped_at_gate = gate_stopped.load(std::sync::atomic::Ordering::SeqCst);
-            if !wrote && !stopped_at_gate {
-                let now = self.head_of::<A>(id).await?;
-                if now != loaded.head {
-                    return Err(A::Error::from(
-                        crate::concurrency_error(
-                            id.clone().into(),
-                            loaded.head.version,
-                            now.version,
-                        )
-                        .with_operation("execute_cached"),
-                    ));
-                }
-            }
-            if let Some((version, count, event)) = appended? {
-                // The append was checked against the cached version, so the head moved by
-                // exactly what it wrote.
-                loaded.head = StreamHead {
-                    version,
-                    stream_seq: loaded.head.stream_seq + count,
-                    event: Some(event),
-                };
-            }
-            *cached = Some(loaded);
-            Ok(())
-        })
-        .await
-    }
-
-    /// The head of the stream at `id`; the default — version and place 0 — for a stream
-    /// that does not exist yet.
-    async fn head_of<A: Aggregate>(&self, id: &A::StreamId) -> Result<StreamHead, A::Error> {
-        let stream_id: Urn = id.clone().into();
-        // The head event through `uidx_events_stream_seq`; none for a stream whose head
-        // place holds no live event, which every reader of it then sees the same way.
-        let head: Option<(i64, i64, Option<uuid::Uuid>)> = sqlx::query_as(
-            "SELECT s.version, s.stream_seq, e.id FROM streams s \
-               LEFT JOIN events e ON e.stream_id = s.id AND e.stream_seq = s.stream_seq \
-              WHERE s.id = $1",
+        self.execute_loaded::<A>(
+            id,
+            metadata,
+            &command,
+            services,
+            Execution::Direct(expected_version),
+            None,
+            Append::Bulk(&self.store),
         )
-        .bind(stream_id.to_string())
-        .fetch_optional(self.store.pool())
         .await
-        .map_err(|error| A::Error::from(crate::db_error(error)))?;
-        Ok(
-            head.map_or_else(StreamHead::default, |(version, stream_seq, event)| {
-                StreamHead {
-                    version,
-                    stream_seq,
-                    event,
-                }
-            }),
-        )
-    }
-
-    /// Load the aggregate at `id` at its latest state, with the head that state is at.
-    ///
-    /// The head is read before the events, so a write landing between the two leaves it
-    /// behind the state rather than ahead of it: the next reuse sees a head that moved
-    /// and loads again, which costs a load and never a stale decision.
-    async fn fetch_loaded<A: Aggregate + Sync>(
-        &self,
-        id: &A::StreamId,
-    ) -> Result<Loaded<A>, A::Error> {
-        let head = self.head_of::<A>(id).await?;
-        let aggregate = self.fetch_aggregate::<A>(id).await?;
-        Ok(Loaded { aggregate, head })
+        .map(|loaded| loaded.aggregate)
     }
 }

@@ -65,12 +65,12 @@ impl Aggregate for BankAccount {
 
     async fn handle(
         &self,
-        command: Self::Command,
+        command: &Self::Command,
         _services: &Self::Services,
     ) -> replay::Result<Vec<Self::Event>> {
         match command {
             BankAccountCommand::Deposit { amount } => {
-                Ok(vec![BankAccountEvent::Deposited { amount }])
+                Ok(vec![BankAccountEvent::Deposited { amount: *amount }])
             }
         }
     }

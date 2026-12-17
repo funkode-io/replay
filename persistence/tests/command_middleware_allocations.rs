@@ -118,3 +118,26 @@ async fn a_middleware_costs_a_command_a_bounded_number_of_bytes() {
         );
     }
 }
+
+#[tokio::test]
+async fn an_implicit_version_does_not_copy_a_large_command() {
+    let cqrs = Cqrs::new(InMemoryEventStore::new());
+    let id = ProbeUrn::new("large-command").unwrap();
+    let measure = async |version| {
+        let command = ProbeCommand::Refuse {
+            reason: "x".repeat(1024 * 1024),
+        };
+        let start = allocated_so_far();
+        let result = cqrs
+            .execute::<Probe>(&id, Metadata::default(), command, &(), version)
+            .await;
+        assert!(result.is_err());
+        allocated_so_far() - start
+    };
+    let explicit = measure(Some(0)).await;
+    let implicit = measure(None).await;
+    assert!(
+        implicit <= explicit + 4096,
+        "implicit {implicit}, explicit {explicit}"
+    );
+}

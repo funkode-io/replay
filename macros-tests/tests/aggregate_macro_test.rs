@@ -71,32 +71,34 @@ impl Aggregate for BankAccount {
 
     async fn handle(
         &self,
-        command: Self::Command,
+        command: &Self::Command,
         services: &Self::Services,
     ) -> Result<Vec<Self::Event>, Self::Error> {
         match command {
             BankAccountCommand::OpenAccount { account_number } => {
-                if !services.validate_account_number(&account_number).await {
+                if !services.validate_account_number(account_number).await {
                     return Err(replay::Error::business_rule_violation(
                         "Invalid account number: must be at least 5 characters",
                     )
                     .with_operation("OpenAccount")
                     .with_context("account_number", account_number.clone()));
                 }
-                Ok(vec![BankAccountEvent::AccountOpened { account_number }])
+                Ok(vec![BankAccountEvent::AccountOpened {
+                    account_number: account_number.clone(),
+                }])
             }
             BankAccountCommand::Deposit { amount } => {
-                Ok(vec![BankAccountEvent::Deposited { amount }])
+                Ok(vec![BankAccountEvent::Deposited { amount: *amount }])
             }
             BankAccountCommand::Withdraw { amount } => {
-                if self.balance < amount {
+                if self.balance < *amount {
                     Err(
                         replay::Error::business_rule_violation("Insufficient balance")
                             .with_operation("Withdraw")
                             .with_context("tried_amount", amount),
                     )
                 } else {
-                    Ok(vec![BankAccountEvent::Withdrawn { amount }])
+                    Ok(vec![BankAccountEvent::Withdrawn { amount: *amount }])
                 }
             }
         }
@@ -172,7 +174,7 @@ mod tests {
             account_number: "ACC12345".to_string(),
         };
 
-        let result = account.handle(command, &services).await;
+        let result = account.handle(&command, &services).await;
         assert!(result.is_ok());
         let events = result.unwrap();
         assert_eq!(events.len(), 1);
@@ -194,7 +196,7 @@ mod tests {
             account_number: "A123".to_string(),
         };
 
-        let result = account.handle(command, &services).await;
+        let result = account.handle(&command, &services).await;
         assert!(result.is_err());
 
         let error = result.unwrap_err();
@@ -912,11 +914,13 @@ mod tests {
 
             async fn handle(
                 &self,
-                command: Self::Command,
+                command: &Self::Command,
                 _services: &Self::Services,
             ) -> Result<Vec<Self::Event>, Self::Error> {
                 match command {
-                    ManagerCommand::Update { thing } => Ok(vec![ManagerEvent::Updated { thing }]),
+                    ManagerCommand::Update { thing } => Ok(vec![ManagerEvent::Updated {
+                        thing: thing.clone(),
+                    }]),
                 }
             }
         }
@@ -936,7 +940,7 @@ mod tests {
         let services = ();
         let runtime = tokio::runtime::Runtime::new().unwrap();
         let events = runtime
-            .block_on(manager.handle(command, &services))
+            .block_on(manager.handle(&command, &services))
             .unwrap();
 
         // Apply the events
@@ -1005,13 +1009,13 @@ mod tests {
 
             async fn handle(
                 &self,
-                command: Self::Command,
+                command: &Self::Command,
                 _services: &Self::Services,
             ) -> Result<Vec<Self::Event>, Self::Error> {
                 match command {
                     ProcessorCommand::Process { item } => {
                         // item is T::Item which is String
-                        let _: String = item;
+                        let _: &String = item;
                         Ok(vec![ProcessorEvent::Processed {
                             count: self.count + 1,
                         }])
@@ -1031,7 +1035,7 @@ mod tests {
         let services = ();
         let runtime = tokio::runtime::Runtime::new().unwrap();
         let events = runtime
-            .block_on(processor.handle(command, &services))
+            .block_on(processor.handle(&command, &services))
             .unwrap();
 
         processor.apply_all(events);
@@ -1061,9 +1065,13 @@ mod tests {
                 }
             }
 
-            fn read_to_string(&mut self) -> String {
+            fn read_to_string(&self) -> String {
                 let mut result = String::new();
-                self.data.read_to_string(&mut result).unwrap();
+                self.data
+                    .get_ref()
+                    .as_slice()
+                    .read_to_string(&mut result)
+                    .unwrap();
                 result
             }
         }
@@ -1107,11 +1115,11 @@ mod tests {
 
             async fn handle(
                 &self,
-                command: Self::Command,
+                command: &Self::Command,
                 _services: &Self::Services,
             ) -> Result<Vec<Self::Event>, Self::Error> {
                 match command {
-                    FileProcessorCommand::ProcessBytes { mut reader } => {
+                    FileProcessorCommand::ProcessBytes { reader } => {
                         // Process the byte stream
                         let content = reader.read_to_string();
                         Ok(vec![FileProcessorEvent::BytesProcessed { content }])
@@ -1133,7 +1141,7 @@ mod tests {
         let services = ();
         let runtime = tokio::runtime::Runtime::new().unwrap();
         let events = runtime
-            .block_on(processor.handle(command, &services))
+            .block_on(processor.handle(&command, &services))
             .unwrap();
 
         // Apply the events
@@ -1187,12 +1195,13 @@ mod tests {
             type Error = replay::Error;
             type Services = ();
 
-            async fn handle(
+            fn handle(
                 &self,
-                command: Self::Command,
+                command: &Self::Command,
                 _services: &Self::Services,
-            ) -> Result<Vec<Self::Event>, Self::Error> {
-                match command {
+            ) -> impl std::future::Future<Output = Result<Vec<Self::Event>, Self::Error>> + Send
+            {
+                std::future::ready(match command {
                     StreamProcessorCommand::ProcessStream { receiver } => {
                         let mut count = 0;
                         // Consume all messages from the receiver
@@ -1203,7 +1212,7 @@ mod tests {
                             count: self.messages_received + count,
                         }])
                     }
-                }
+                })
             }
         }
 
@@ -1225,7 +1234,7 @@ mod tests {
         let services = ();
         let runtime = tokio::runtime::Runtime::new().unwrap();
         let events = runtime
-            .block_on(processor.handle(command, &services))
+            .block_on(processor.handle(&command, &services))
             .unwrap();
 
         processor.apply_all(events);

@@ -59,6 +59,12 @@ pub fn db_error(error: sqlx::Error) -> replay::Error {
     }
 }
 
+const VERSION_CHECK: &str = "store_events";
+
+pub(crate) fn is_version_conflict(error: &replay::Error) -> bool {
+    error.kind() == replay::ErrorKind::Conflict && error.operation() == VERSION_CHECK
+}
+
 /// Create a concurrency conflict error
 pub fn concurrency_error(
     stream_id: Urn,
@@ -66,7 +72,7 @@ pub fn concurrency_error(
     actual_version: i64,
 ) -> replay::Error {
     replay::Error::conflict("Stream version mismatch")
-        .with_operation("store_events")
+        .with_operation(VERSION_CHECK)
         .with_context("stream_id", stream_id.to_string())
         .with_context("expected_version", expected_version)
         .with_context("actual_version", actual_version)

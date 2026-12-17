@@ -55,12 +55,16 @@ impl replay::Aggregate for Acl {
 
     async fn handle(
         &self,
-        command: Self::Command,
+        command: &Self::Command,
         _services: &Self::Services,
     ) -> Result<Vec<Self::Event>, Self::Error> {
         Ok(match command {
-            AclCommand::Grant { member } => vec![AclEvent::Granted { member }],
-            AclCommand::Revoke { member } => vec![AclEvent::Revoked { member }],
+            AclCommand::Grant { member } => vec![AclEvent::Granted {
+                member: member.clone(),
+            }],
+            AclCommand::Revoke { member } => vec![AclEvent::Revoked {
+                member: member.clone(),
+            }],
         })
     }
 }

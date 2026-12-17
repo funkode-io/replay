@@ -77,11 +77,13 @@ impl Aggregate for User {
 
     async fn handle(
         &self,
-        command: Self::Command,
+        command: &Self::Command,
         _services: &Self::Services,
     ) -> replay::Result<Vec<Self::Event>> {
         match command {
-            UserCommand::Register { name } => Ok(vec![UserEvent::Registered { name }]),
+            UserCommand::Register { name } => {
+                Ok(vec![UserEvent::Registered { name: name.clone() }])
+            }
         }
     }
 }
@@ -151,26 +153,31 @@ impl Aggregate for BankAccount {
 
     async fn handle(
         &self,
-        command: Self::Command,
+        command: &Self::Command,
         _services: &Self::Services,
     ) -> replay::Result<Vec<Self::Event>> {
         match command {
             BankAccountCommand::OpenAccount { owner } => {
-                Ok(vec![BankAccountEvent::AccountOpened { owner }])
+                Ok(vec![BankAccountEvent::AccountOpened {
+                    owner: owner.clone(),
+                }])
             }
             BankAccountCommand::Deposit { amount, reference } => {
-                Ok(vec![BankAccountEvent::Deposited { amount, reference }])
+                Ok(vec![BankAccountEvent::Deposited {
+                    amount: *amount,
+                    reference: reference.clone(),
+                }])
             }
             BankAccountCommand::Withdraw { amount } => {
-                if self.balance < amount {
+                if self.balance < *amount {
                     return Err(replay::Error::business_rule_violation("Insufficient funds")
                         .with_operation("Withdraw")
                         .with_context("amount_tried", amount));
                 }
-                Ok(vec![BankAccountEvent::Withdrawn { amount }])
+                Ok(vec![BankAccountEvent::Withdrawn { amount: *amount }])
             }
             BankAccountCommand::CloseMonth { month } => Ok(vec![BankAccountEvent::MonthlyClosed {
-                month,
+                month: *month,
                 closing_balance: self.balance,
             }]),
         }
@@ -257,22 +264,22 @@ impl Aggregate for PolicyFeeLedger {
 
     async fn handle(
         &self,
-        command: Self::Command,
+        command: &Self::Command,
         _services: &Self::Services,
     ) -> replay::Result<Vec<Self::Event>> {
         match command {
             PolicyFeeLedgerCommand::Credit { amount } => {
-                Ok(vec![PolicyFeeLedgerEvent::Credited { amount }])
+                Ok(vec![PolicyFeeLedgerEvent::Credited { amount: *amount }])
             }
             PolicyFeeLedgerCommand::ChargeFee { amount, charge_key } => {
-                if self.applied_charge_keys.contains(&charge_key) {
+                if self.applied_charge_keys.contains(charge_key) {
                     // A charge already applied under this key: absorb as no-op.
                     return Ok(Vec::new());
                 }
 
                 Ok(vec![PolicyFeeLedgerEvent::FeeCharged {
-                    amount,
-                    charge_key,
+                    amount: *amount,
+                    charge_key: charge_key.clone(),
                 }])
             }
         }

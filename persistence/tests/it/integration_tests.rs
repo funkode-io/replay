@@ -88,7 +88,7 @@ impl replay::Aggregate for BankAccount {
 
     async fn handle(
         &self,
-        command: Self::Command,
+        command: &Self::Command,
         _services: &Self::Services,
     ) -> Result<Vec<Self::Event>, Self::Error> {
         match command {
@@ -96,25 +96,25 @@ impl replay::Aggregate for BankAccount {
                 effective_on,
                 amount,
             } => Ok(vec![BankAccountEvent::Deposited {
-                operation_date: effective_on,
-                amount,
+                operation_date: *effective_on,
+                amount: *amount,
             }]),
             BankAccountCommand::Withdraw {
                 effective_on,
                 amount,
             } => {
-                if self.balance < amount {
+                if self.balance < *amount {
                     return Err(replay::Error::business_rule_violation("Insufficient funds")
                         .with_operation("Withdraw")
                         .with_context("amount_tried", amount));
                 }
                 Ok(vec![BankAccountEvent::Withdrawn {
-                    operation_date: effective_on,
-                    amount,
+                    operation_date: *effective_on,
+                    amount: *amount,
                 }])
             }
             BankAccountCommand::CloseMonth { month } => Ok(vec![BankAccountEvent::MonthlyClosed {
-                month,
+                month: *month,
                 closing_balance: self.balance,
             }]),
         }
@@ -180,11 +180,11 @@ impl replay::Aggregate for SnapshotBox {
 
     async fn handle(
         &self,
-        command: Self::Command,
+        command: &Self::Command,
         _services: &Self::Services,
     ) -> Result<Vec<Self::Event>, Self::Error> {
         match command {
-            SnapshotBoxCommand::Bump { by } => Ok(vec![SnapshotBoxEvent::Bumped { by }]),
+            SnapshotBoxCommand::Bump { by } => Ok(vec![SnapshotBoxEvent::Bumped { by: *by }]),
         }
     }
 }
@@ -261,24 +261,26 @@ impl replay::Aggregate for IdempotentFeeAccount {
 
     async fn handle(
         &self,
-        command: Self::Command,
+        command: &Self::Command,
         _services: &Self::Services,
     ) -> Result<Vec<Self::Event>, Self::Error> {
         match command {
             IdempotentFeeAccountCommand::Open { balance } => {
-                Ok(vec![IdempotentFeeAccountEvent::Opened { balance }])
+                Ok(vec![IdempotentFeeAccountEvent::Opened {
+                    balance: *balance,
+                }])
             }
             IdempotentFeeAccountCommand::ChargeFee { amount, charge_key } => {
                 // Idempotent command shape: a charge already applied under this key is a
                 // no-op. The key is domain data the reacting rule can see — a policy is
                 // not given the triggering event's identity (ADR-0027).
-                if self.applied_charge_keys.contains(&charge_key) {
+                if self.applied_charge_keys.contains(charge_key) {
                     return Ok(Vec::new());
                 }
 
                 Ok(vec![IdempotentFeeAccountEvent::FeeCharged {
-                    amount,
-                    charge_key,
+                    amount: *amount,
+                    charge_key: charge_key.clone(),
                 }])
             }
         }
@@ -4441,7 +4443,7 @@ impl replay::Aggregate for AlwaysFailsAccount {
 
     async fn handle(
         &self,
-        command: Self::Command,
+        command: &Self::Command,
         _services: &Self::Services,
     ) -> Result<Vec<Self::Event>, Self::Error> {
         let AlwaysFailsAccountCommand::Touch { nonce } = command;
@@ -5058,7 +5060,7 @@ impl replay::Aggregate for OrderedPickyAccount {
 
     async fn handle(
         &self,
-        command: Self::Command,
+        command: &Self::Command,
         _services: &Self::Services,
     ) -> Result<Vec<Self::Event>, Self::Error> {
         let OrderedPickyAccountCommand::Touch { nonce } = command;
@@ -5068,7 +5070,7 @@ impl replay::Aggregate for OrderedPickyAccount {
                     .with_operation("Touch"),
             )
         } else {
-            Ok(vec![OrderedPickyAccountEvent::Touched { nonce }])
+            Ok(vec![OrderedPickyAccountEvent::Touched { nonce: *nonce }])
         }
     }
 }
@@ -6021,13 +6023,13 @@ impl replay::Aggregate for ImportAggregate {
 
     async fn handle_stream(
         &self,
-        command: Self::Command,
+        command: &Self::Command,
         _services: &Self::Services,
     ) -> Result<futures::stream::BoxStream<'static, Result<Self::Event, Self::Error>>, Self::Error>
     {
         use futures::StreamExt;
         let ImportCommand::ImportRows { count } = command;
-        Ok(futures::stream::iter((0..count).map(|n| Ok(ImportEvent::RowImported { n }))).boxed())
+        Ok(futures::stream::iter((0..*count).map(|n| Ok(ImportEvent::RowImported { n }))).boxed())
     }
 }
 

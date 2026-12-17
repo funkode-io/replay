@@ -121,8 +121,8 @@ async fn begin_read_committed(
     Ok(tx)
 }
 
-/// Begin a maintenance transaction: READ COMMITTED, every lock wait bounded by `wait`.
-async fn begin_maintenance(
+/// Begin a READ COMMITTED transaction with every lock wait bounded by `wait`.
+async fn begin_locked_transaction(
     pool: &Pool<Postgres>,
     wait: Duration,
 ) -> Result<sqlx::Transaction<'static, Postgres>, sqlx::Error> {
@@ -806,9 +806,10 @@ impl PostgresEventStoreBuilder {
         const OPERATION: &str = "reset_after_logical_restore";
         let failed = |error: sqlx::Error| crate::db_error(error).with_operation(OPERATION);
 
-        let mut tx = begin_maintenance(&self.pool, resolve_stream_lock_wait(self.stream_lock_wait))
-            .await
-            .map_err(failed)?;
+        let mut tx =
+            begin_locked_transaction(&self.pool, resolve_stream_lock_wait(self.stream_lock_wait))
+                .await
+                .map_err(failed)?;
 
         if !restore::schema_has_catch_up(&mut tx)
             .await
@@ -1350,7 +1351,7 @@ impl PostgresEventStore {
         let lock_failed =
             |error| stream_lock_error(error, &named, self.stream_lock_wait, OPERATION);
 
-        let mut tx = begin_maintenance(&self.pool, self.stream_lock_wait)
+        let mut tx = begin_locked_transaction(&self.pool, self.stream_lock_wait)
             .await
             .map_err(failed)?;
 
@@ -1454,7 +1455,7 @@ impl PostgresEventStore {
                 .with_context("projection", name.to_string())
         };
 
-        let mut tx = begin_maintenance(&self.pool, self.stream_lock_wait)
+        let mut tx = begin_locked_transaction(&self.pool, self.stream_lock_wait)
             .await
             .map_err(failed)?;
         retirement::lock(&mut tx, name).await.map_err(|error| {
@@ -1490,7 +1491,7 @@ impl PostgresEventStore {
         wait: bool,
     ) -> Result<u64, replay::Error> {
         // READ COMMITTED, so the registry row and the cut below are read after whoever
-        // held the lock committed. Not `begin_maintenance`: its lock bound would also
+        // held the lock committed. Not `begin_locked_transaction`: its lock bound would also
         // bound the wait for the advisory lock, which is set below for that reason.
         let mut tx = begin_read_committed(&self.pool)
             .await
@@ -1646,10 +1647,7 @@ struct Appender<'s, E, Sink> {
     /// once per event; each event then shares the document behind the cheap `Metadata`
     /// handle.
     metadata_json: Value,
-    /// The caller's expected version, checked against the stream head on the append's
-    /// first event only.
     expected_version: Option<i64>,
-    is_first: bool,
     lane: AppendLane,
     sink: Sink,
     /// The events of the open transaction not yet handed to the inline projections.
@@ -1683,7 +1681,6 @@ where
             metadata,
             metadata_json,
             expected_version,
-            is_first: true,
             lane,
             sink,
             pending: Vec::new(),
@@ -1703,14 +1700,8 @@ where
         let event_data = serde_json::to_value(&event).map_err(crate::ser_error)?;
         let id = Uuid::new_v4();
 
-        // Optimistic concurrency is checked once, on the append's first event. The
-        // caller's expected version is matched against the stream head inside
-        // `append_event`, whose `SELECT ... FOR UPDATE` locks the stream row for the rest
-        // of the transaction. Every later event passes a NULL expected version: the
-        // version has been incremented since — under the lock in the same transaction,
-        // or by the append's own earlier segments — so re-checking it against the
-        // original expectation would spuriously conflict.
-        let expected = if self.is_first {
+        // Each segment releases the stream row lock at commit (ADR-0037).
+        let expected = if self.written == 0 {
             self.expected_version
         } else {
             None
@@ -1746,30 +1737,40 @@ where
                 )
             })?;
 
-        // No row means an optimistic-concurrency mismatch in `append_event` (only
-        // possible on the first event). Surface it as a concurrency_error and let the
-        // transaction roll back so no partial append commits.
         let Some(row) = row else {
-            let actual_version: i64 =
-                sqlx::query_scalar("SELECT version FROM streams WHERE id = $1")
-                    .bind(self.stream_id.to_string())
-                    .fetch_optional(&mut *conn)
-                    .await
-                    .map_err(crate::db_error)?
-                    .unwrap_or(0);
-
-            return Err(crate::concurrency_error(
-                self.stream_id.clone(),
-                self.expected_version.unwrap_or(actual_version),
-                actual_version,
-            ));
+            return Err(version_mismatch(
+                conn,
+                &self.stream_id,
+                expected.expect("a version was checked"),
+            )
+            .await);
         };
 
-        self.is_first = false;
+        // write_event now holds the stream row lock. A separate statement sees a
+        // replacement committed while that lock was being acquired.
+        if let (Some(version), Some(head_id)) = (expected, self.sink.expected_head_id()) {
+            let still_live: bool = sqlx::query_scalar(
+                "SELECT EXISTS (SELECT FROM events WHERE id = $1 AND stream_id = $2 \
+                 AND version = $3 AND aggregate_version IS NULL)",
+            )
+            .bind(head_id)
+            .bind(self.stream_id.as_str())
+            .bind(version)
+            .fetch_one(&mut *conn)
+            .await
+            .map_err(crate::db_error)?;
+            if !still_live {
+                return Err(
+                    crate::concurrency_error(self.stream_id.clone(), version, version)
+                        .with_context("expected_event_id", head_id),
+                );
+            }
+        }
         self.written += 1;
 
         let persisted_id: Uuid = row.get("id");
         let version: i64 = row.get("version");
+        self.expected_version = Some(version);
         let created: chrono::DateTime<Utc> = row.get("created");
 
         // Notify the sink as each event is appended (inside the transaction) so a
@@ -1879,6 +1880,21 @@ where
     }
 }
 
+async fn version_mismatch(
+    conn: &mut sqlx::PgConnection,
+    stream_id: &Urn,
+    expected: i64,
+) -> replay::Error {
+    match sqlx::query_scalar("SELECT version FROM streams WHERE id = $1")
+        .bind(stream_id.to_string())
+        .fetch_optional(conn)
+        .await
+    {
+        Ok(actual) => crate::concurrency_error(stream_id.clone(), expected, actual.unwrap_or(0)),
+        Err(error) => crate::db_error(error),
+    }
+}
+
 impl PostgresEventStore {
     /// Open a transaction for the append, its wait for the stream row bounded.
     ///
@@ -1887,11 +1903,9 @@ impl PostgresEventStore {
     /// append end on the server and hand its connection back, instead of holding one for
     /// as long as the blocker lasts (funkode-io/replay#205).
     async fn begin_append(&self) -> Result<sqlx::Transaction<'static, Postgres>, replay::Error> {
-        let mut transaction = self.pool.begin().await.map_err(crate::db_error)?;
-        crate::lock_wait::bound(&mut transaction, self.stream_lock_wait)
+        begin_locked_transaction(&self.pool, self.stream_lock_wait)
             .await
-            .map_err(crate::db_error)?;
-        Ok(transaction)
+            .map_err(crate::db_error)
     }
 
     /// [`EventStore::store_events_stream`] on the **bulk lane**, committed in **segments**
@@ -1909,7 +1923,7 @@ impl PostgresEventStore {
     /// while it waits. A failure — the producer's, a write's, a projection's, the gate's
     /// — rolls back the segment it is in and is returned; earlier segments stand, as if
     /// the domain had issued them as separate commands. Optimistic concurrency is
-    /// checked on the first event only.
+    /// checked on the first event of each segment.
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn store_bulk_events_stream<S, ES, Sink, Gate>(
         &self,
@@ -1998,6 +2012,28 @@ impl PostgresEventStore {
 }
 
 impl EventStore for PostgresEventStore {
+    async fn stream_head<S: replay::EventStream>(
+        &self,
+        id: &S::StreamId,
+    ) -> Result<crate::StreamHead, replay::Error> {
+        let stream_id: Urn = id.clone().into();
+        let head: Option<(i64, Option<Uuid>)> = sqlx::query_as(
+            "SELECT s.version, e.id FROM streams s \
+               LEFT JOIN events e ON e.stream_id = s.id AND e.stream_seq = s.stream_seq \
+                                  AND e.aggregate_version IS NULL \
+              WHERE s.id = $1",
+        )
+        .bind(stream_id.to_string())
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(crate::db_error)?;
+        Ok(
+            head.map_or_else(crate::StreamHead::default, |(version, event)| {
+                crate::StreamHead { version, event }
+            }),
+        )
+    }
+
     async fn store_events_stream<S, ES, Sink, Gate>(
         &self,
         stream_id: &S::StreamId,
@@ -2145,11 +2181,7 @@ impl EventStore for PostgresEventStore {
         let stream_id: Urn = aggregate.get_id().clone().into();
         let stream_id_str = stream_id.to_string();
 
-        let mut tx = self.pool.begin().await.map_err(crate::db_error)?;
-
-        // The same bound as the append path, on the same row: a compaction queued behind
-        // an append is stranded exactly as an append queued behind a compaction is.
-        crate::lock_wait::bound(&mut tx, self.stream_lock_wait)
+        let mut tx = begin_locked_transaction(&self.pool, self.stream_lock_wait)
             .await
             .map_err(crate::db_error)?;
 
@@ -2236,20 +2268,24 @@ impl EventStore for PostgresEventStore {
         //    them, since the archived originals carry the true history.
         let stream_type = A::stream_type();
         let meta_json = metadata.to_json();
-        for event in compacted.iter() {
+        for (expected, event) in (0_i64..).zip(compacted.iter()) {
             let event_type = event.event_type();
             let data = serde_json::to_value(event).map_err(crate::ser_error)?;
 
-            sqlx::query("SELECT id FROM write_event($1, $2, $3, $4, $5, $6, NULL, TRUE)")
+            let row = sqlx::query("SELECT id FROM write_event($1, $2, $3, $4, $5, $6, $7, TRUE)")
                 .bind(Uuid::new_v4())
                 .bind(&data)
                 .bind(&meta_json)
                 .bind(&event_type)
                 .bind(&stream_id_str)
                 .bind(&stream_type)
-                .execute(&mut *tx)
+                .bind(expected)
+                .fetch_optional(&mut *tx)
                 .await
                 .map_err(crate::db_error)?;
+            if row.is_none() {
+                return Err(version_mismatch(&mut tx, &stream_id, expected).await);
+            }
         }
 
         // 7. Update the stream version to the count of compacted events, and advance the

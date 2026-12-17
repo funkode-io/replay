@@ -397,7 +397,28 @@ async fn count_tally_loads() -> tokio::sync::MutexGuard<'static, ()> {
 /// Armed with a pool, the next `Tally` handler opens its own tally through it while it
 /// decides — after the worker checked the head, before the decision lands. Only tests
 /// holding [`TALLY_TESTS`] arm it, so it is that test's.
-static OPEN_WHILE_DECIDING: std::sync::Mutex<Option<PgPool>> = std::sync::Mutex::new(None);
+static OPEN_WHILE_DECIDING: std::sync::Mutex<Option<OutsideOpen>> = std::sync::Mutex::new(None);
+
+struct OutsideOpen {
+    pool: PgPool,
+    recreate: bool,
+}
+
+fn arm_outside_open(pool: &PgPool, recreate: bool) {
+    *OPEN_WHILE_DECIDING.lock().unwrap() = Some(OutsideOpen {
+        pool: pool.clone(),
+        recreate,
+    });
+}
+
+async fn delete_tally(pool: &PgPool, id: &str) {
+    for statement in [
+        "DELETE FROM events WHERE stream_id = $1",
+        "DELETE FROM streams WHERE id = $1",
+    ] {
+        sqlx::query(statement).bind(id).execute(pool).await.unwrap();
+    }
+}
 
 async fn write_tally_event(pool: &PgPool, stream_id: &str, event: &TallyEvent) {
     sqlx::query(
@@ -434,6 +455,11 @@ define_aggregate! {
         commands: {
             Count { tag: String },
             CountIfOpen { tag: String },
+            CountIfOpenStreamed { tag: String },
+            CountIfClosed { tag: String },
+            Race { writer: Arc<OnceLock<PgPool>> },
+            BusyWhileClosed { streamed: bool },
+            StageCount { barrier: Arc<tokio::sync::Barrier> },
             Touch {},
         },
         events: {
@@ -465,7 +491,7 @@ impl replay::Aggregate for Tally {
 
     async fn handle(
         &self,
-        command: Self::Command,
+        command: &Self::Command,
         _services: &Self::Services,
     ) -> Result<Vec<Self::Event>, Self::Error> {
         // A write by somebody else while this handler decides, when a test has armed one.
@@ -473,20 +499,79 @@ impl replay::Aggregate for Tally {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .take();
-        if let Some(pool) = armed {
+        if let Some(OutsideOpen { pool, recreate }) = armed {
+            if recreate {
+                delete_tally(&pool, self.id.to_urn().as_ref()).await;
+            }
             write_tally_event(&pool, self.id.to_urn().as_ref(), &TallyEvent::Opened).await;
         }
         match command {
-            TallyCommand::Count { tag } => Ok(vec![TallyEvent::Counted { tag }]),
+            TallyCommand::Count { tag } => Ok(vec![TallyEvent::Counted { tag: tag.clone() }]),
+            TallyCommand::Race { writer } => {
+                write_tally_event(
+                    writer.get().unwrap(),
+                    self.id.to_urn().as_ref(),
+                    &TallyEvent::Counted {
+                        tag: "racer".into(),
+                    },
+                )
+                .await;
+                Ok(vec![TallyEvent::Counted {
+                    tag: "stale".into(),
+                }])
+            }
+            TallyCommand::BusyWhileClosed { .. } if !self.open => {
+                Err(replay::Error::busy("closed"))
+            }
+            TallyCommand::BusyWhileClosed { .. } => Ok(vec![]),
+            TallyCommand::StageCount { .. } => Ok(vec![TallyEvent::Counted {
+                tag: "fresh".into(),
+            }]),
+            TallyCommand::CountIfClosed { .. } if self.open => Ok(vec![]),
+            TallyCommand::CountIfClosed { tag } => {
+                Ok(vec![TallyEvent::Counted { tag: tag.clone() }])
+            }
             // A decision that appends nothing when it refuses: what a stale instance
             // would get wrong without ever reaching the append's version check.
-            TallyCommand::CountIfOpen { tag } if self.open => Ok(vec![TallyEvent::Counted { tag }]),
-            TallyCommand::CountIfOpen { .. } => Err(replay::Error::business_rule_violation(
-                "the tally is not open",
-            )),
+            TallyCommand::CountIfOpen { tag } | TallyCommand::CountIfOpenStreamed { tag }
+                if self.open =>
+            {
+                Ok(vec![TallyEvent::Counted { tag: tag.clone() }])
+            }
+            TallyCommand::CountIfOpen { .. } | TallyCommand::CountIfOpenStreamed { .. } => Err(
+                replay::Error::business_rule_violation("the tally is not open"),
+            ),
             // A decision to do nothing: an append of no events, which still meets the
             // commit gate.
             TallyCommand::Touch => Ok(vec![]),
+        }
+    }
+
+    async fn handle_stream(
+        &self,
+        command: &Self::Command,
+        services: &Self::Services,
+    ) -> replay::Result<futures::stream::BoxStream<'static, replay::Result<TallyEvent>>> {
+        if let TallyCommand::StageCount { barrier } = command {
+            if self.counted == 0 {
+                let barrier = Arc::clone(barrier);
+                return Ok(Box::pin(async_stream::stream! {
+                    yield Ok(TallyEvent::Counted { tag: "rolled-back".into() });
+                    barrier.wait().await;
+                    barrier.wait().await;
+                    yield Err(replay::Error::business_rule_violation("no earlier counts"));
+                }));
+            }
+        }
+        let streamed = matches!(
+            command,
+            TallyCommand::CountIfOpenStreamed { .. }
+                | TallyCommand::BusyWhileClosed { streamed: true }
+        );
+        match self.handle(command, services).await {
+            Ok(events) => Ok(Box::pin(futures::stream::iter(events.into_iter().map(Ok)))),
+            Err(error) if streamed => Ok(Box::pin(futures::stream::iter([Err(error)]))),
+            Err(error) => Err(error),
         }
     }
 }
@@ -607,27 +692,9 @@ impl CommandMiddleware for WriteBetweenCommands {
                 let pool = self.pool.get().expect("the pool is set before any import");
                 let event = &self.outside;
                 if self.recreate {
-                    for statement in [
-                        "DELETE FROM events WHERE stream_id = $1",
-                        "DELETE FROM streams WHERE id = $1",
-                    ] {
-                        sqlx::query(statement)
-                            .bind(context.stream_id().to_string())
-                            .execute(pool)
-                            .await
-                            .expect("deleting the stream must succeed");
-                    }
+                    delete_tally(pool, context.stream_id().as_str()).await;
                 }
-                sqlx::query(
-                    "SELECT id FROM write_event(gen_random_uuid(), $1, '{}'::jsonb, $2, $3, \
-                     'Tally', NULL, FALSE)",
-                )
-                .bind(serde_json::to_value(event).expect("a tally event serialises"))
-                .bind(replay::Event::event_type(event))
-                .bind(context.stream_id().to_string())
-                .fetch_one(pool)
-                .await
-                .expect("the outside write must succeed");
+                write_tally_event(pool, context.stream_id().as_str(), event).await;
             }
             Next::Continue
         })
@@ -931,28 +998,276 @@ async fn a_recreated_stream_is_not_mistaken_for_the_cached_one_postgres_test() {
     harness.shutdown().await;
 }
 
-/// Arms [`OPEN_WHILE_DECIDING`] for the second command the `even` tally receives.
 #[derive(Clone, Default)]
-struct ArmOnSecondCommand {
+struct OpenTallyDuringSecondDecision {
     pool: Arc<OnceLock<PgPool>>,
     tally_commands: Arc<AtomicUsize>,
 }
 
-impl CommandMiddleware for ArmOnSecondCommand {
+impl CommandMiddleware for OpenTallyDuringSecondDecision {
     fn before<'a>(&'a self, context: CommandContextMut<'a>) -> BoxFuture<'a, Next> {
         Box::pin(async move {
             if context.stream_type() == "Tally"
                 && context.causation().is_some()
                 && self.tally_commands.fetch_add(1, Ordering::SeqCst) + 1 == 2
             {
-                *OPEN_WHILE_DECIDING
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner) =
-                    Some(self.pool.get().expect("the pool is set").clone());
+                arm_outside_open(self.pool.get().expect("the pool is set"), false);
             }
             Next::Continue
         })
     }
+}
+
+#[tokio::test]
+async fn direct_command_redecides_after_a_concurrent_append_postgres_test() {
+    let _counting = count_tally_loads().await;
+    let database = common::postgres_image::postgres_database().await;
+    let pool = PgPool::connect(&database.url()).await.unwrap();
+    sqlx::migrate!("./tests/migrations")
+        .run(&pool)
+        .await
+        .unwrap();
+    let cqrs =
+        replay_persistence::Cqrs::new(replay_persistence::PostgresEventStore::new(pool.clone()));
+    for (name, recreate) in [("direct", false), ("recreated", true)] {
+        let id = TallyUrn::new(name).unwrap();
+        if recreate {
+            write_tally_event(
+                &pool,
+                id.to_urn().as_ref(),
+                &TallyEvent::Counted { tag: "old".into() },
+            )
+            .await;
+        }
+        arm_outside_open(&pool, recreate);
+        let command = TallyCommand::CountIfClosed {
+            tag: "stale".into(),
+        };
+        let tally = cqrs
+            .execute::<Tally>(&id, replay::Metadata::default(), command, &(), None)
+            .await
+            .unwrap();
+
+        assert!(tally.open, "{name}");
+        assert_eq!(cqrs.fetch_aggregate::<Tally>(&id).await.unwrap().counted, 0);
+    }
+
+    arm_outside_open(&pool, false);
+    let id = TallyUrn::new("streamed-refusal").unwrap();
+    let tally = cqrs
+        .execute_bulk::<Tally>(
+            &id,
+            replay::Metadata::default(),
+            TallyCommand::CountIfOpenStreamed {
+                tag: "fresh".into(),
+            },
+            &(),
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(tally.counted, 1);
+}
+
+#[tokio::test]
+async fn a_raced_handler_stays_busy_postgres_test() {
+    let _counting = count_tally_loads().await;
+    let database = common::postgres_image::postgres_database().await;
+    let pool = PgPool::connect(&database.url()).await.unwrap();
+    sqlx::migrate!("./tests/migrations")
+        .run(&pool)
+        .await
+        .unwrap();
+    let cqrs =
+        replay_persistence::Cqrs::new(replay_persistence::PostgresEventStore::new(pool.clone()));
+
+    for streamed in [false, true] {
+        let id = TallyUrn::new(format!("busy-{streamed}")).unwrap();
+        arm_outside_open(&pool, false);
+        let result = cqrs
+            .execute::<Tally>(
+                &id,
+                replay::Metadata::default(),
+                TallyCommand::BusyWhileClosed { streamed },
+                &(),
+                None,
+            )
+            .await;
+        assert_eq!(result.err().unwrap().kind(), replay::ErrorKind::Busy);
+        assert!(cqrs.fetch_aggregate::<Tally>(&id).await.unwrap().open);
+    }
+}
+
+#[tokio::test]
+async fn a_rolled_back_producer_redecides_from_the_persisted_head() {
+    let _counting = count_tally_loads().await;
+    let cqrs = replay_persistence::Cqrs::new(replay_persistence::InMemoryEventStore::new());
+    let id = TallyUrn::new("staged").unwrap();
+    let barrier = Arc::new(tokio::sync::Barrier::new(2));
+    let staged = cqrs.execute::<Tally>(
+        &id,
+        replay::Metadata::default(),
+        TallyCommand::StageCount {
+            barrier: barrier.clone(),
+        },
+        &(),
+        None,
+    );
+    let writer = async {
+        barrier.wait().await;
+        cqrs.execute::<Tally>(
+            &id,
+            replay::Metadata::default(),
+            TallyCommand::Count {
+                tag: "other".into(),
+            },
+            &(),
+            None,
+        )
+        .await
+        .unwrap();
+        barrier.wait().await;
+    };
+    let (result, ()) = tokio::join!(staged, writer);
+    assert_eq!(result.unwrap().counted, 2);
+    assert_eq!(cqrs.fetch_aggregate::<Tally>(&id).await.unwrap().counted, 2);
+}
+
+#[tokio::test]
+async fn a_conflict_spends_one_dispatch_budget_and_preserves_siblings_on_both_lanes_postgres_test()
+{
+    let _counting = count_tally_loads().await;
+    for (label, on_bulk) in [("online_budget", false), ("bulk_budget", true)] {
+        let pool = Arc::new(OnceLock::new());
+        let writer = Arc::clone(&pool);
+        let harness = PolicyDaemonHarness::start(label, move |builder, policy| {
+            let settings = if on_bulk {
+                bulk()
+            } else {
+                PolicySettings::new().starting_at(StartAt::Beginning)
+            };
+            let writer = Arc::clone(&writer);
+            builder
+                .register_services::<Tally>(())
+                .register_policy_fn::<ProbeEvent, _>(policy, settings, move |_| {
+                    [
+                        TallyCommand::Count {
+                            tag: "first".into(),
+                        },
+                        TallyCommand::Race {
+                            writer: Arc::clone(&writer),
+                        },
+                        TallyCommand::Count { tag: "last".into() },
+                    ]
+                    .map(|command| Dispatch::to::<Tally>(TallyUrn::new("target").unwrap(), command))
+                    .into()
+                })
+        })
+        .await;
+        pool.set(harness.pool().clone()).unwrap();
+        if on_bulk {
+            harness.await_bulk_registration(harness.policy_name()).await;
+            harness.bulk_import("trigger", &tags("count", 1)).await;
+            harness
+                .observe("bulk work to settle", || async {
+                    (harness.all_bulk_work().await == 0).then_some(())
+                })
+                .await;
+        } else {
+            let trigger = harness.ping("trigger", "count").await;
+            harness.await_passed(trigger.global_position).await;
+        }
+        assert_eq!(
+            counted(&harness, "target").await,
+            ["first", "racer", "racer", "racer", "racer", "last"],
+            "{label}"
+        );
+        let parked = harness.dead_letters().await;
+        assert_eq!(parked.len(), 1);
+        assert_eq!(parked[0].dispatch_ordinal, Some(1));
+        assert_eq!(
+            parked[0].error_kind,
+            replay::ErrorKind::Conflict.to_string()
+        );
+        harness.shutdown().await;
+    }
+}
+
+fn count_once_if_closed(event: &ObservedEvent<ProbeEvent>) -> Vec<Dispatch> {
+    if !matches!(event.data, ProbeEvent::Pinged { .. }) {
+        return vec![];
+    }
+    ["first", "second"]
+        .map(|target| {
+            Dispatch::to::<Tally>(
+                TallyUrn::new(target).unwrap(),
+                TallyCommand::CountIfClosed { tag: target.into() },
+            )
+        })
+        .into()
+}
+
+async fn assert_only_the_closed_tally_counted(harness: &PolicyDaemonHarness) {
+    assert_eq!(counted(harness, "first").await, ["first"]);
+    assert_eq!(counted(harness, "second").await, ["opened"]);
+}
+
+#[tokio::test]
+async fn online_dispatch_redecides_after_a_concurrent_append_postgres_test() {
+    let _counting = count_tally_loads().await;
+    let middleware = OpenTallyDuringSecondDecision::default();
+    let pool = Arc::clone(&middleware.pool);
+    let harness = PolicyDaemonHarness::start_with_middleware(
+        "online_one_off_race",
+        middleware,
+        |builder, policy| {
+            builder
+                .register_services::<Tally>(())
+                .register_policy_fn::<ProbeEvent, _>(
+                    policy,
+                    PolicySettings::new().starting_at(StartAt::Beginning),
+                    count_once_if_closed,
+                )
+        },
+    )
+    .await;
+    pool.set(harness.pool().clone())
+        .expect("the pool is set once");
+    let trigger = harness.ping("trigger", "count").await;
+    harness.await_passed(trigger.global_position).await;
+
+    assert_only_the_closed_tally_counted(&harness).await;
+    assert_eq!(harness.parked_row_count().await, 0);
+    harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn bulk_dispatch_redecides_without_repeating_a_committed_sibling_postgres_test() {
+    let _counting = count_tally_loads().await;
+    let middleware = OpenTallyDuringSecondDecision::default();
+    let pool = Arc::clone(&middleware.pool);
+    let harness = PolicyDaemonHarness::start_with_middleware(
+        "bulk_one_off_race",
+        middleware,
+        |builder, policy| {
+            builder
+                .register_services::<Tally>(())
+                .register_policy_fn::<ProbeEvent, _>(policy, bulk(), count_once_if_closed)
+        },
+    )
+    .await;
+    pool.set(harness.pool().clone()).unwrap();
+    harness.await_bulk_registration(harness.policy_name()).await;
+    harness.bulk_import("trigger", &tags("count", 1)).await;
+    harness
+        .observe("the bulk work to commit", || async {
+            (harness.all_bulk_work().await == 0).then_some(())
+        })
+        .await;
+
+    assert_only_the_closed_tally_counted(&harness).await;
+    assert_eq!(harness.parked_row_count().await, 0);
+    harness.shutdown().await;
 }
 
 /// A write landing while the handler decides — after the head was checked — does not
@@ -962,7 +1277,7 @@ impl CommandMiddleware for ArmOnSecondCommand {
 #[tokio::test]
 async fn a_refusal_raced_by_a_write_is_retried_postgres_test() {
     let _counting = count_tally_loads().await;
-    let middleware = ArmOnSecondCommand::default();
+    let middleware = OpenTallyDuringSecondDecision::default();
     let pool = Arc::clone(&middleware.pool);
     let harness = PolicyDaemonHarness::start_with_middleware(
         "grouped_raced",
@@ -1011,10 +1326,7 @@ impl CommandMiddleware for BusyAtGateWhileMoved {
                 && context.causation().is_some()
                 && self.tally_commands.fetch_add(1, Ordering::SeqCst) + 1 == 2
             {
-                *OPEN_WHILE_DECIDING
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner) =
-                    Some(self.pool.get().expect("the pool is set").clone());
+                arm_outside_open(self.pool.get().expect("the pool is set"), false);
                 self.busy_at_next_gate.store(true, Ordering::SeqCst);
             }
             Next::Continue

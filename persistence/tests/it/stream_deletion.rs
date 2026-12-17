@@ -298,11 +298,11 @@ impl replay::Aggregate for Shelf {
 
     async fn handle(
         &self,
-        command: Self::Command,
+        command: &Self::Command,
         _services: &Self::Services,
     ) -> Result<Vec<Self::Event>, Self::Error> {
         let ShelfCommand::Stock { sku } = command;
-        Ok(vec![ShelfEvent::Stocked { sku }])
+        Ok(vec![ShelfEvent::Stocked { sku: sku.clone() }])
     }
 }
 

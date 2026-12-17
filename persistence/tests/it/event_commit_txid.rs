@@ -70,15 +70,18 @@ impl replay::Aggregate for Ledger {
 
     async fn handle(
         &self,
-        command: Self::Command,
+        command: &Self::Command,
         _services: &Self::Services,
     ) -> Result<Vec<Self::Event>, Self::Error> {
         Ok(match command {
-            LedgerCommand::Add { amount } => vec![LedgerEvent::Added { amount }],
+            LedgerCommand::Add { amount } => vec![LedgerEvent::Added { amount: *amount }],
             // Two events from one command, hence one transaction: the pair is what makes
             // "the transaction that wrote it" distinguishable from "one id per event".
             LedgerCommand::AddTwice { amount } => {
-                vec![LedgerEvent::Added { amount }, LedgerEvent::Added { amount }]
+                vec![
+                    LedgerEvent::Added { amount: *amount },
+                    LedgerEvent::Added { amount: *amount },
+                ]
             }
         })
     }

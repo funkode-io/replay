@@ -415,7 +415,7 @@ mod tests {
 
         async fn handle(
             &self,
-            _command: Self::Command,
+            _command: &Self::Command,
             _services: &Self::Services,
         ) -> Result<Vec<Self::Event>, Self::Error> {
             Ok(vec![])
