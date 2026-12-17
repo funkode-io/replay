@@ -53,9 +53,10 @@ pub trait Aggregate: Sync + Send + EventStream {
     type Error: std::error::Error + From<Error> + Sync + Send;
     type Services: Sync + Send;
 
+    /// A concurrency retry borrows this command again after reloading the aggregate.
     fn handle(
         &self,
-        command: Self::Command,
+        command: &Self::Command,
         services: &Self::Services,
     ) -> impl Future<Output = Result<Vec<Self::Event>, Self::Error>> + Send {
         let _ = (command, services);
@@ -66,22 +67,23 @@ pub trait Aggregate: Sync + Send + EventStream {
     ///
     /// Returns an **owned** stream of `Result<Self::Event, Self::Error>` that does not borrow
     /// the aggregate, so a caller can fold each event into the same aggregate as it streams.
-    /// The default wraps [`handle`](Aggregate::handle), so existing aggregates get a streaming
-    /// path for free.
+    /// The default wraps [`handle`](Aggregate::handle). A streaming import must reopen
+    /// its input on each call so a retry starts at the same record.
     ///
     /// The stream is boxed so that its type does not capture the `&self` borrow; this keeps it
     /// `'static` and lets a consumer hold `&mut self` to fold events while the stream is alive.
     fn handle_stream(
         &self,
-        command: Self::Command,
+        command: &Self::Command,
         services: &Self::Services,
     ) -> impl Future<Output = HandleStreamResult<Self::Event, Self::Error>> + Send
     where
         Self::Event: 'static,
         Self::Error: 'static,
     {
+        let decision = self.handle(command, services);
         async move {
-            let events = self.handle(command, services).await?;
+            let events = decision.await?;
             Ok(futures::stream::iter(events.into_iter().map(Ok)).boxed())
         }
     }
@@ -95,7 +97,7 @@ pub trait Aggregate: Sync + Send + EventStream {
         Self: Sized,
     {
         async move {
-            let events = self.handle(command, services).await?;
+            let events = self.handle(&command, services).await?;
             self.apply_all(events.clone());
             Ok(events)
         }
@@ -139,9 +141,10 @@ pub trait Aggregate: Sync + EventStream {
     type Error: std::error::Error + From<Error> + Sync;
     type Services: Sync;
 
+    /// A concurrency retry borrows this command again after reloading the aggregate.
     fn handle(
         &self,
-        command: Self::Command,
+        command: &Self::Command,
         services: &Self::Services,
     ) -> impl Future<Output = Result<Vec<Self::Event>, Self::Error>> {
         let _ = (command, services);
@@ -152,19 +155,20 @@ pub trait Aggregate: Sync + EventStream {
     ///
     /// Returns an **owned** stream of `Result<Self::Event, Self::Error>` that does not borrow
     /// the aggregate, so a caller can fold each event into the same aggregate as it streams.
-    /// The default wraps [`handle`](Aggregate::handle), so existing aggregates get a streaming
-    /// path for free.
+    /// The default wraps [`handle`](Aggregate::handle). A streaming import must reopen
+    /// its input on each call so a retry starts at the same record.
     fn handle_stream(
         &self,
-        command: Self::Command,
+        command: &Self::Command,
         services: &Self::Services,
     ) -> impl Future<Output = HandleStreamResult<Self::Event, Self::Error>>
     where
         Self::Event: 'static,
         Self::Error: 'static,
     {
+        let decision = self.handle(command, services);
         async move {
-            let events = self.handle(command, services).await?;
+            let events = decision.await?;
             Ok(futures::stream::iter(events.into_iter().map(Ok)).boxed_local())
         }
     }
@@ -178,7 +182,7 @@ pub trait Aggregate: Sync + EventStream {
         Self: Sized,
     {
         async move {
-            let events = self.handle(command, services).await?;
+            let events = self.handle(&command, services).await?;
             self.apply_all(events.clone());
             Ok(events)
         }
@@ -492,12 +496,14 @@ mod tests {
 
         async fn handle(
             &self,
-            command: Self::Command,
+            command: &Self::Command,
             _services: &Self::Services,
         ) -> Result<Vec<Self::Event>, Self::Error> {
             match command {
                 BankAccountCommand::OpenAccount { account_number } => {
-                    Ok(vec![BankAccountEvent::AccountOpened { account_number }])
+                    Ok(vec![BankAccountEvent::AccountOpened {
+                        account_number: account_number.clone(),
+                    }])
                 }
                 BankAccountCommand::Deposit { amount } => {
                     if self.account_number.is_empty() {
@@ -505,11 +511,11 @@ mod tests {
                             .with_operation("Deposit"));
                     }
 
-                    Ok(vec![BankAccountEvent::Deposited { amount }])
+                    Ok(vec![BankAccountEvent::Deposited { amount: *amount }])
                 }
                 BankAccountCommand::Withdraw { amount } => {
                     // validate that the account has enough balance
-                    if self.balance < amount {
+                    if self.balance < *amount {
                         Err(
                             crate::Error::business_rule_violation("Insufficient balance")
                                 .with_operation("Withdraw")
@@ -517,7 +523,7 @@ mod tests {
                                 .with_context("amount_withdrawn", amount),
                         )
                     } else {
-                        Ok(vec![BankAccountEvent::Withdrawn { amount }])
+                        Ok(vec![BankAccountEvent::Withdrawn { amount: *amount }])
                     }
                 }
             }
@@ -541,7 +547,7 @@ mod tests {
 
         // for each command we handle the command and apply the events to the aggregate
         for command in [open_account, deposit, withdraw] {
-            let events = aggregate.handle(command, &services).await.unwrap();
+            let events = aggregate.handle(&command, &services).await.unwrap();
             aggregate.apply_all(events);
         }
 
@@ -577,7 +583,7 @@ mod tests {
             .unwrap();
 
         // withdraw 200
-        let result = aggregate.handle(withdraw, &services).await;
+        let result = aggregate.handle(&withdraw, &services).await;
 
         assert!(result.is_err());
         let error = result.err().unwrap();
@@ -637,12 +643,9 @@ mod tests {
         };
 
         // Streaming yields exactly what `handle` would have returned.
-        let stream = aggregate
-            .handle_stream(command.clone(), &services)
-            .await
-            .unwrap();
+        let stream = aggregate.handle_stream(&command, &services).await.unwrap();
         let streamed: Vec<BankAccountEvent> = stream.try_collect().await.unwrap();
-        let collected = aggregate.handle(command, &services).await.unwrap();
+        let collected = aggregate.handle(&command, &services).await.unwrap();
 
         assert_eq!(streamed, collected);
         assert_eq!(
@@ -728,10 +731,10 @@ mod tests {
         // `Vec` is never materialised.
         async fn handle_stream(
             &self,
-            command: Self::Command,
+            command: &Self::Command,
             _services: &Self::Services,
         ) -> HandleStreamResult<Self::Event, Self::Error> {
-            let ImportCommand::ImportRows { count } = command;
+            let ImportCommand::ImportRows { count } = *command;
             Ok(
                 futures::stream::iter((0..count).map(|n| Ok(ImportEvent::RowImported { n })))
                     .boxed(),
@@ -751,7 +754,7 @@ mod tests {
         // The stream is owned ('static) and does not borrow the aggregate, so we can
         // fold each event into `&mut aggregate` while draining the stream.
         let mut stream = aggregate
-            .handle_stream(ImportCommand::ImportRows { count: 5 }, &())
+            .handle_stream(&ImportCommand::ImportRows { count: 5 }, &())
             .await
             .unwrap();
 
@@ -773,7 +776,7 @@ mod tests {
         let aggregate = ImportAggregate::with_id(id);
 
         let events = aggregate
-            .handle(ImportCommand::ImportRows { count: 3 }, &())
+            .handle(&ImportCommand::ImportRows { count: 3 }, &())
             .await
             .unwrap();
 

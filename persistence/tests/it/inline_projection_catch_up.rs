@@ -55,11 +55,11 @@ impl replay::Aggregate for Till {
 
     async fn handle(
         &self,
-        command: Self::Command,
+        command: &Self::Command,
         _services: &Self::Services,
     ) -> Result<Vec<Self::Event>, Self::Error> {
         let TillCommand::Ring { amount } = command;
-        Ok(vec![TillEvent::Rang { amount }])
+        Ok(vec![TillEvent::Rang { amount: *amount }])
     }
 }
 

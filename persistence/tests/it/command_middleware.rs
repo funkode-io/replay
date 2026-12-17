@@ -179,11 +179,11 @@ impl replay::Aggregate for Tally {
 
     async fn handle(
         &self,
-        command: Self::Command,
+        command: &Self::Command,
         _services: &Self::Services,
     ) -> Result<Vec<Self::Event>, Self::Error> {
         let TallyCommand::Count { times } = command;
-        Ok((1..=times).map(|n| TallyEvent::Counted { n }).collect())
+        Ok((1..=*times).map(|n| TallyEvent::Counted { n }).collect())
     }
 }
 

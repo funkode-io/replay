@@ -1,6 +1,6 @@
 # Context digest: replay
 
-<!-- built from 69edd76 fingerprint 99d58c0849288900 on 2026-12-17; refresh: run the context-digest skill -->
+<!-- built from f63a722 fingerprint 903e27552a12f222 on 2026-12-17; refresh: run the context-digest skill -->
 
 Read this first, then the sections your ticket touches.
 

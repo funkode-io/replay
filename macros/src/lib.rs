@@ -473,9 +473,6 @@ pub fn define_aggregate(input: TokenStream) -> TokenStream {
     let state_fields = &aggregate_def.state_fields;
 
     // Generate command variants
-    let command_clone = aggregate_def
-        .command_clone
-        .then(|| quote!(#[derive(Clone)]));
     let command_variants = aggregate_def.commands.iter().map(|cmd| {
         let variant_name = &cmd.name;
         if cmd.fields.is_empty() {
@@ -632,7 +629,6 @@ pub fn define_aggregate(input: TokenStream) -> TokenStream {
         }
 
         // Command enum
-        #command_clone
         pub enum #command_name <#command_type_params> #command_where_clause {
             #(#command_variants),*
         }

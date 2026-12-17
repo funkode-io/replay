@@ -121,8 +121,8 @@ async fn begin_read_committed(
     Ok(tx)
 }
 
-/// Begin a maintenance transaction: READ COMMITTED, every lock wait bounded by `wait`.
-async fn begin_maintenance(
+/// Begin a READ COMMITTED transaction with every lock wait bounded by `wait`.
+async fn begin_locked_transaction(
     pool: &Pool<Postgres>,
     wait: Duration,
 ) -> Result<sqlx::Transaction<'static, Postgres>, sqlx::Error> {
@@ -806,9 +806,10 @@ impl PostgresEventStoreBuilder {
         const OPERATION: &str = "reset_after_logical_restore";
         let failed = |error: sqlx::Error| crate::db_error(error).with_operation(OPERATION);
 
-        let mut tx = begin_maintenance(&self.pool, resolve_stream_lock_wait(self.stream_lock_wait))
-            .await
-            .map_err(failed)?;
+        let mut tx =
+            begin_locked_transaction(&self.pool, resolve_stream_lock_wait(self.stream_lock_wait))
+                .await
+                .map_err(failed)?;
 
         if !restore::schema_has_catch_up(&mut tx)
             .await
@@ -1350,7 +1351,7 @@ impl PostgresEventStore {
         let lock_failed =
             |error| stream_lock_error(error, &named, self.stream_lock_wait, OPERATION);
 
-        let mut tx = begin_maintenance(&self.pool, self.stream_lock_wait)
+        let mut tx = begin_locked_transaction(&self.pool, self.stream_lock_wait)
             .await
             .map_err(failed)?;
 
@@ -1454,7 +1455,7 @@ impl PostgresEventStore {
                 .with_context("projection", name.to_string())
         };
 
-        let mut tx = begin_maintenance(&self.pool, self.stream_lock_wait)
+        let mut tx = begin_locked_transaction(&self.pool, self.stream_lock_wait)
             .await
             .map_err(failed)?;
         retirement::lock(&mut tx, name).await.map_err(|error| {
@@ -1490,7 +1491,7 @@ impl PostgresEventStore {
         wait: bool,
     ) -> Result<u64, replay::Error> {
         // READ COMMITTED, so the registry row and the cut below are read after whoever
-        // held the lock committed. Not `begin_maintenance`: its lock bound would also
+        // held the lock committed. Not `begin_locked_transaction`: its lock bound would also
         // bound the wait for the advisory lock, which is set below for that reason.
         let mut tx = begin_read_committed(&self.pool)
             .await
@@ -1902,11 +1903,9 @@ impl PostgresEventStore {
     /// append end on the server and hand its connection back, instead of holding one for
     /// as long as the blocker lasts (funkode-io/replay#205).
     async fn begin_append(&self) -> Result<sqlx::Transaction<'static, Postgres>, replay::Error> {
-        let mut transaction = self.pool.begin().await.map_err(crate::db_error)?;
-        crate::lock_wait::bound(&mut transaction, self.stream_lock_wait)
+        begin_locked_transaction(&self.pool, self.stream_lock_wait)
             .await
-            .map_err(crate::db_error)?;
-        Ok(transaction)
+            .map_err(crate::db_error)
     }
 
     /// [`EventStore::store_events_stream`] on the **bulk lane**, committed in **segments**
@@ -2182,11 +2181,7 @@ impl EventStore for PostgresEventStore {
         let stream_id: Urn = aggregate.get_id().clone().into();
         let stream_id_str = stream_id.to_string();
 
-        let mut tx = self.pool.begin().await.map_err(crate::db_error)?;
-
-        // The same bound as the append path, on the same row: a compaction queued behind
-        // an append is stranded exactly as an append queued behind a compaction is.
-        crate::lock_wait::bound(&mut tx, self.stream_lock_wait)
+        let mut tx = begin_locked_transaction(&self.pool, self.stream_lock_wait)
             .await
             .map_err(crate::db_error)?;
 

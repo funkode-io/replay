@@ -69,11 +69,11 @@ impl replay::Aggregate for Ledger {
 
     async fn handle(
         &self,
-        command: Self::Command,
+        command: &Self::Command,
         _services: &Self::Services,
     ) -> Result<Vec<Self::Event>, Self::Error> {
         let LedgerCommand::Add { amount } = command;
-        Ok(vec![LedgerEvent::Added { amount }])
+        Ok(vec![LedgerEvent::Added { amount: *amount }])
     }
 }
 
@@ -438,4 +438,42 @@ async fn a_zero_wait_restores_the_unbounded_behaviour_postgres_test() {
         .await
         .expect("the appending task must not panic")
         .expect("the append completes once the row is free");
+}
+
+#[tokio::test]
+async fn an_append_waiting_for_a_writer_reloads_even_on_a_repeatable_read_pool_postgres_test() {
+    let (pool, url, _database) = start_pool().await;
+    let (id, stream) = seeded_stream(&pool, "repeatable-read").await;
+    sqlx::query("SET default_transaction_isolation = 'repeatable read'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let cqrs = Cqrs::new(store(&pool, Duration::from_secs(10)).await);
+    let mut writer = PgConnection::connect(&url).await.unwrap();
+    let mut tx = writer.begin().await.unwrap();
+    let event = LedgerEvent::Added { amount: 2.0 };
+    sqlx::query("SELECT id FROM write_event(gen_random_uuid(), $1, '{}'::jsonb, $2, $3, 'Ledger', NULL, FALSE)")
+        .bind(serde_json::to_value(&event).unwrap())
+        .bind(replay::Event::event_type(&event))
+        .bind(stream)
+        .execute(&mut *tx).await.unwrap();
+
+    let release = async {
+        tokio::time::timeout(WAITED_ENOUGH, async {
+            loop {
+                let blocked: bool = sqlx::query_scalar(
+                    "SELECT EXISTS(SELECT FROM pg_stat_activity WHERE pg_backend_pid() = ANY(pg_blocking_pids(pid)))"
+                ).fetch_one(&mut *tx).await.unwrap();
+                if blocked { break; }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }).await.expect("the append waits for the writer");
+        tx.commit().await.unwrap();
+    };
+    let (result, ()) = tokio::join!(append(&cqrs, &id, 4.0), release);
+    result.unwrap();
+    assert_eq!(
+        cqrs.fetch_aggregate::<Ledger>(&id).await.unwrap().balance,
+        7.0
+    );
 }

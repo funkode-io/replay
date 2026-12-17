@@ -54,11 +54,11 @@ impl replay::Aggregate for Ledger {
 
     async fn handle(
         &self,
-        command: Self::Command,
+        command: &Self::Command,
         _services: &Self::Services,
     ) -> Result<Vec<Self::Event>, Self::Error> {
         let LedgerCommand::Add { amount } = command;
-        Ok(vec![LedgerEvent::Added { amount }])
+        Ok(vec![LedgerEvent::Added { amount: *amount }])
     }
 }
 

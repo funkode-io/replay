@@ -64,9 +64,9 @@ mark and their work rows. Every event of a bulk execution is stamped `lane = bul
   work queued, which is the same outcome as the domain issuing them as separate
   commands. The error is returned to the caller. Every middleware's `before_commit` is
   asked once per segment.
-- **The expected version is checked against the stream's head before the first segment
-  only.** Superseded by [ADR-0037](0037-append-at-the-hydrated-stream-version.md),
-  which checks every segment.
+- **Each segment checks its starting head.** After the first commit, the expected
+  head is the one left by the previous segment
+  ([ADR-0037](0037-append-at-the-hydrated-stream-version.md)).
 
 The fan-out happens at the append. One statement joins the transaction's bulk events to
 `policy_bulk_registrations` and inserts a row into
@@ -190,10 +190,8 @@ import drain. Pending bulk work keeps a Policy `Working`.
   a bulk whose segments stand. Its aggregate is the checkpoint, so a rerun must be
   idempotent at the command, as any command must be, and the continuation logic lives
   in the domain's `handle_stream`.
-- **Segments do not fence the stream.** An online write may land between two segments
-  of a bulk on the same stream, and the bulk does not fail because of it. A domain that
-  must not interleave runs its bulk on a stream that nothing else writes to while the
-  bulk runs.
+- **Segments do not fence the stream.** A write between segments makes the next
+  segment fail with `Conflict`. Earlier segments and their queued work stand.
 - **Delivery on the bulk lane is bounded by the queue depth**, not by a cadence: a
   worker runs until its queue is empty. A bulk event of a type that no bulk Policy
   tracks is written and queued for nobody.

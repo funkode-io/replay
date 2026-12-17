@@ -32,10 +32,26 @@ enum Append<'a, ES> {
     Bulk(&'a PostgresEventStore),
 }
 
+enum Execution {
+    Direct(Option<i64>),
+    Policy,
+}
+
 enum Attempt<E> {
     Committed,
     NoWrite(Result<(), E>),
     Stale(replay::Error),
+}
+
+fn is_business_refusal(error: &(dyn std::error::Error + 'static)) -> bool {
+    let mut cause = Some(error);
+    while let Some(error) = cause {
+        if let Some(error) = error.downcast_ref::<replay::Error>() {
+            return error.kind() == replay::ErrorKind::BusinessRuleViolation;
+        }
+        cause = error.source();
+    }
+    false
 }
 
 impl<ES: EventStore> Append<'_, ES> {
@@ -43,7 +59,7 @@ impl<ES: EventStore> Append<'_, ES> {
         &self,
         id: &A::StreamId,
         loaded: &mut Loaded<A>,
-        command: A::Command,
+        command: &A::Command,
         services: &A::Services,
         metadata: replay::Metadata,
         gate: &MiddlewareGate,
@@ -56,10 +72,10 @@ impl<ES: EventStore> Append<'_, ES> {
             Ok(events) => events,
             Err(error) => return Ok(Attempt::NoWrite(Err(error))),
         };
-        let mut producer_failed = false;
+        let mut producer_error = None;
         let events = events.map_err(|error| {
-            producer_failed = true;
-            replay::Error::internal("aggregate event producer failed").with_source(error)
+            producer_error = Some(error);
+            replay::Error::internal("aggregate event producer failed")
         });
 
         let head = loaded.head;
@@ -93,14 +109,20 @@ impl<ES: EventStore> Append<'_, ES> {
             }
         };
 
-        let wrote = head != loaded.head;
+        let staged = head != loaded.head;
+        let may_have_committed_segments = staged && matches!(self, Self::Bulk(_));
+        if let Some(error) = producer_error {
+            if may_have_committed_segments {
+                return Err(error);
+            }
+            return Ok(Attempt::NoWrite(Err(error)));
+        }
         match result {
-            Ok(()) if wrote => Ok(Attempt::Committed),
+            Ok(()) if staged => Ok(Attempt::Committed),
             Ok(()) => Ok(Attempt::NoWrite(Ok(()))),
-            Err(error) if producer_failed && !wrote => Ok(Attempt::NoWrite(Err(error.into()))),
             Err(error)
                 if gate.stopped.load(std::sync::atomic::Ordering::SeqCst)
-                    || (wrote && matches!(self, Self::Bulk(_))) =>
+                    || may_have_committed_segments =>
             {
                 Err(error.into())
             }
@@ -298,9 +320,8 @@ impl<ES: EventStore> Cqrs<ES> {
     /// Run `command` against the aggregate at `id` and append the events it produces.
     ///
     /// With `None`, a concurrent write triggers one fresh load and a second decision.
-    /// `Some(version)` requires that exact head and never retries. A command clone must
-    /// reproduce the same input at bounded cost. Share large inputs through an `Arc`
-    /// or pass a source that can be reopened. The handler may be called twice.
+    /// `Some(version)` requires that exact head and never retries. Both decisions
+    /// borrow the same command. A streaming handler must reopen its input per decision.
     ///
     /// Each registered [command middleware](Self::with_middleware) runs its `before`
     /// first, in registration order. The first that does not answer
@@ -332,14 +353,13 @@ impl<ES: EventStore> Cqrs<ES> {
     where
         A::Event: 'static,
         A::Error: 'static,
-        A::Command: Clone,
     {
         self.execute_loaded::<A>(
             id,
             metadata,
-            command,
+            &command,
             services,
-            expected_version,
+            Execution::Direct(expected_version),
             None,
             Append::Online(&self.store),
         )
@@ -347,18 +367,17 @@ impl<ES: EventStore> Cqrs<ES> {
         .map(|loaded| loaded.aggregate)
     }
 
-    pub(crate) async fn execute_cached<A: Aggregate>(
+    pub(crate) async fn execute_policy<A: Aggregate>(
         &self,
         cached: &mut Option<Loaded<A>>,
         id: &A::StreamId,
         metadata: replay::Metadata,
-        command: A::Command,
+        command: &A::Command,
         services: &A::Services,
     ) -> Result<(), A::Error>
     where
         A::Event: 'static,
         A::Error: 'static,
-        A::Command: Clone,
     {
         let previous = cached.take();
         let loaded = self
@@ -367,7 +386,7 @@ impl<ES: EventStore> Cqrs<ES> {
                 metadata,
                 command,
                 services,
-                None,
+                Execution::Policy,
                 previous,
                 Append::Online(&self.store),
             )
@@ -454,16 +473,15 @@ impl<ES: EventStore> Cqrs<ES> {
         &self,
         id: &A::StreamId,
         metadata: replay::Metadata,
-        command: A::Command,
+        command: &A::Command,
         services: &A::Services,
-        expected_version: Option<i64>,
+        execution: Execution,
         cached: Option<Loaded<A>>,
         append: Append<'_, ES>,
     ) -> Result<Loaded<A>, A::Error>
     where
         A::Event: 'static,
         A::Error: 'static,
-        A::Command: Clone,
     {
         self.through_middleware::<A, _, _, _>(id, metadata, |metadata, gate| async move {
             let mut loaded = match cached {
@@ -478,7 +496,7 @@ impl<ES: EventStore> Cqrs<ES> {
                         .await?
                 }
             };
-            if let Some(expected) = expected_version {
+            if let Execution::Direct(Some(expected)) = execution {
                 if loaded.head.version != expected {
                     return Err(crate::concurrency_error(
                         id.clone().into(),
@@ -489,32 +507,31 @@ impl<ES: EventStore> Cqrs<ES> {
                 }
             }
 
-            let mut retry = expected_version.is_none().then(|| command.clone());
-            let mut command = command;
+            let mut retry = matches!(execution, Execution::Direct(None));
             loop {
+                let head = loaded.head;
                 let attempt = append
                     .decide_and_append(id, &mut loaded, command, services, metadata.clone(), &gate)
                     .await?;
                 let conflict = match attempt {
                     Attempt::Committed => return Ok(loaded),
                     Attempt::Stale(error) => error,
+                    Attempt::NoWrite(Err(error)) if !is_business_refusal(&error) => {
+                        return Err(error)
+                    }
                     Attempt::NoWrite(decision) => {
                         let now = self.store.stream_head::<A>(id).await?;
-                        if now == loaded.head {
+                        if now == head {
                             decision?;
                             return Ok(loaded);
                         }
-                        crate::concurrency_error(
-                            id.clone().into(),
-                            loaded.head.version,
-                            now.version,
-                        )
+                        crate::concurrency_error(id.clone().into(), head.version, now.version)
                     }
                 };
-                let Some(next) = retry.take() else {
+                if !retry {
                     return Err(conflict.into());
-                };
-                command = next;
+                }
+                retry = false;
                 loaded = self
                     .load::<A>(id, AggregateVersion::Latest, None, None)
                     .await?;
@@ -718,14 +735,13 @@ impl Cqrs<PostgresEventStore> {
     where
         A::Event: 'static,
         A::Error: 'static,
-        A::Command: Clone,
     {
         self.execute_loaded::<A>(
             id,
             metadata,
-            command,
+            &command,
             services,
-            expected_version,
+            Execution::Direct(expected_version),
             None,
             Append::Bulk(&self.store),
         )

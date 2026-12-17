@@ -47,16 +47,12 @@ mod bulk_lane;
 /// Erased, services-bound execution path for one aggregate type.
 ///
 /// Registered via [`PolicyRunnerBuilder::register_services`], which captures the
-/// concrete aggregate `A` *and* its `Services`. At drain time the runner looks up
-/// the executor by the [`Dispatch`]'s [`TypeId`] and hands the dispatch over; the
-/// executor takes the `(A::StreamId, A::Command)` pair back out of it and runs it
-/// through [`Cqrs::execute`]. The pair is moved rather than borrowed, which is why the
-/// whole dispatch crosses this seam.
+/// concrete aggregate `A` and its `Services`. Each call runs one timed attempt.
 trait AggregateExecutor: Send + Sync {
     fn execute<'a>(
         &'a self,
         cqrs: &'a Cqrs<PostgresEventStore>,
-        dispatch: Dispatch,
+        dispatch: &'a mut Dispatch,
         metadata: Metadata,
     ) -> BoxFuture<'a, Result<(), replay::Error>>;
 
@@ -77,24 +73,23 @@ where
     A: Aggregate + 'static,
     A::Error: Into<replay::Error>,
     A::StreamId: 'static,
-    A::Command: Clone + 'static,
+    A::Command: Sync + 'static,
     A::Services: Send + Sync + 'static,
 {
     fn execute<'a>(
         &'a self,
         cqrs: &'a Cqrs<PostgresEventStore>,
-        dispatch: Dispatch,
+        dispatch: &'a mut Dispatch,
         metadata: Metadata,
     ) -> BoxFuture<'a, Result<(), replay::Error>> {
         Box::pin(async move {
-            let (id, command) = dispatch.into_parts::<A>().map_err(|_| {
+            let (id, command) = dispatch.parts::<A>().ok_or_else(|| {
                 replay::Error::internal("policy dispatch payload type mismatch")
                     .with_operation("policy_execute")
             })?;
 
-            cqrs.execute::<A>(&id, metadata, command, &self.services, None)
+            cqrs.execute_policy::<A>(&mut None, id, metadata, command, &self.services)
                 .await
-                .map(|_| ())
                 .map_err(Into::into)
         })
     }
@@ -183,7 +178,7 @@ impl PolicyRunnerBuilder {
         A: Aggregate + 'static,
         A::Error: Into<replay::Error>,
         A::StreamId: 'static,
-        A::Command: Clone + 'static,
+        A::Command: Sync + 'static,
         A::Services: Send + Sync + 'static,
     {
         self.executors
@@ -1158,7 +1153,7 @@ impl PolicyRunner {
                 // instead of waiting for the middleware.
                 stand_down: &StandDown::never(),
             };
-            for (ordinal, dispatch) in policy.react_erased(&raw).into_iter().enumerate() {
+            for (ordinal, mut dispatch) in policy.react_erased(&raw).into_iter().enumerate() {
                 if !self.executors.contains_key(&dispatch.target()) {
                     return Err(replay::Error::invalid_input(
                         "no services registered for the aggregate targeted by a policy dispatch",
@@ -1171,7 +1166,7 @@ impl PolicyRunner {
                 let identity = DispatchIdentity::of(ordinal, &dispatch);
                 concluded.dispatching(identity.clone());
                 let outcome = match delivery
-                    .execute_dispatch_within(global_position, &raw, dispatch)
+                    .execute_dispatch_within(global_position, &raw, &mut dispatch)
                     .await
                 {
                     Ok(()) => None,
@@ -2707,7 +2702,11 @@ struct Hold {
     dispatch: DispatchIdentity,
 }
 
-/// Returns `true` for errors whose cause may be transient and worth retrying.
+enum RetryFrom {
+    Dispatch,
+    Reaction,
+}
+
 fn is_retryable(kind: replay::ErrorKind) -> bool {
     use replay::ErrorKind::{Conflict, RateLimited, Unavailable};
     matches!(kind, Unavailable | RateLimited | Conflict)
@@ -2737,6 +2736,10 @@ impl DispatchFailure {
     /// never busy — nothing came back to say so.
     fn busy(&self) -> bool {
         matches!(self, Self::Returned(e) if e.kind() == replay::ErrorKind::Busy)
+    }
+
+    fn conflict(&self) -> bool {
+        matches!(self, Self::Returned(e) if e.kind() == replay::ErrorKind::Conflict)
     }
 
     /// A timeout is retryable by construction: the runner has no evidence the
@@ -3317,10 +3320,8 @@ impl Settlement {
 /// by unwinding, and the failures its siblings produced first are parked with
 /// the panic instead of vanishing with the stack (ADR-0016).
 ///
-/// `failures` is bounded by the number of commands one reaction returns for an
-/// event — the vector `react_erased` already materialises — and is emptied at
-/// the start of every attempt, so what is parked is the settling attempt's
-/// outcome and not a tally across attempts (funkode-io/replay#209).
+/// One failure per dispatch in the current reaction. A conflict resumes that
+/// reaction. Starting a new reaction clears its predecessor's failures (#209).
 ///
 /// The `Mutex` is what makes the type usable across the unwind boundary, not
 /// concurrency: one task pushes, and never across an `await`.
@@ -3328,9 +3329,6 @@ impl Settlement {
 struct PendingFailures(Mutex<Attempt>);
 
 impl PendingFailures {
-    /// Start attempt `number`, discarding what the previous one failed on — a
-    /// retry re-executes the same commands and produces its own failures.
-    ///
     /// Called before the reaction runs, not before the first dispatch: `react`
     /// is user code and can panic, and the panic path must not park an earlier
     /// attempt's failures as if this one had produced them.
@@ -3339,6 +3337,10 @@ impl PendingFailures {
         attempt.number = number;
         attempt.failures.clear();
         attempt.in_flight = None;
+    }
+
+    fn resume(&self, number: u32) {
+        self.lock().number = number;
     }
 
     /// A hold on a busy command opened at `since`.
@@ -3909,9 +3911,8 @@ impl Delivery<'_> {
     /// is the only failure this function cannot observe.
     ///
     /// Parking happens once the delivery settles, not as each attempt produces a
-    /// failure: a retryable command forces another attempt for its siblings too,
-    /// and a permanently failing sibling would otherwise be parked once per
-    /// attempt (funkode-io/replay#209). What is parked is the settling attempt's outcome.
+    /// failure (funkode-io/replay#209). A conflict resumes at the failed dispatch,
+    /// preserving earlier outcomes. Other retries repeat the reaction.
     /// The attempt's failures are buffered in `pending`, which belongs to
     /// [`Self::react_to_event`]: a panic in a later dispatch settles the delivery
     /// from out there, and the failures before it are parked rather than lost to
@@ -3931,10 +3932,7 @@ impl Delivery<'_> {
     /// point of it — a backoff or a dispatch in flight: the delivery then fails,
     /// nothing is parked or advanced, and the next leader delivers the event again.
     ///
-    /// **Re-react safety**: on retry the policy's `react` is called again for the
-    /// same event.  `react` is pure, and the same event yields the same dispatches —
-    /// including the idempotency key the command carries — so a target that absorbs a
-    /// repeated key sees an earlier successful dispatch as a no-op (ADR-0027).
+    /// A whole-reaction retry relies on stable idempotency keys (ADR-0027).
     async fn execute_event_reactions(
         &self,
         policy: &RegisteredPolicy,
@@ -3945,20 +3943,27 @@ impl Delivery<'_> {
         let policy_name = self.policy_name;
         let mut attempt = 0;
         let mut hold: Option<Hold> = None;
+        let mut resume = None;
         loop {
-            pending.begin(attempt);
-            let dispatches = policy.react_erased(raw);
-            let mut executed = 0usize;
-            let mut need_retry = false;
+            let (mut dispatches, mut executed) = match resume.take() {
+                Some(remaining) => {
+                    pending.resume(attempt);
+                    remaining
+                }
+                None => {
+                    pending.begin(attempt);
+                    (
+                        policy.react_erased(raw).into_iter().enumerate().peekable(),
+                        0usize,
+                    )
+                }
+            };
+            let mut retry = None;
             let mut busy = None;
-            // Whether the dispatch the hold is on came back with anything but busy.
             let mut held_dispatch_answered = false;
-            // Whether the held command's first answer out of busy was a transient
-            // failure, which starts the retry budget afresh from there.
-            let mut budget_starts_now = false;
 
-            for (ordinal, dispatch) in dispatches.into_iter().enumerate() {
-                let identity = DispatchIdentity::of(ordinal, &dispatch);
+            while let Some((ordinal, dispatch)) = dispatches.peek_mut() {
+                let identity = DispatchIdentity::of(*ordinal, dispatch);
                 pending.dispatching(identity.clone());
                 let running = self.execute_dispatch_within(global_position, raw, dispatch);
                 // Inside a hold, a dispatch is raced against the worker standing down
@@ -3991,27 +3996,6 @@ impl Delivery<'_> {
                         busy = Some((identity, failure));
                         break; // the reaction is tried again whole, like a retry
                     }
-                    // Out of busy into a transient failure: the budget is the held
-                    // command's from here, whatever its siblings spent of it while it
-                    // was held — they ran every attempt, and it was reached only on
-                    // the ones they left it (ADR-0036: a fresh budget once it answers
-                    // anything else).
-                    Err(failure) if answers_the_hold && failure.retryable() => {
-                        tracing::warn!(
-                            policy          = %policy_name,
-                            event_id        = %raw.id,
-                            global_position,
-                            attempt,
-                            aggregate       = identity.aggregate_name,
-                            target          = %identity.target_stream_id,
-                            error           = %failure,
-                            "held policy dispatch is no longer busy but failed with a retryable \
-                             error; backing off before retry with a fresh budget"
-                        );
-                        need_retry = true;
-                        budget_starts_now = true;
-                        break;
-                    }
                     Err(failure) if failure.declined() => {
                         tracing::info!(
                             policy          = %policy_name,
@@ -4023,7 +4007,18 @@ impl Delivery<'_> {
                             "policy dispatch declined by aggregate business rule; advancing cursor"
                         );
                     }
-                    Err(failure) if failure.retryable() && attempt < MAX_DISPATCH_RETRIES => {
+                    Err(failure)
+                        if failure.retryable()
+                            && (answers_the_hold || attempt < MAX_DISPATCH_RETRIES) =>
+                    {
+                        if answers_the_hold {
+                            attempt = 0;
+                        }
+                        retry = Some(if failure.conflict() {
+                            RetryFrom::Dispatch
+                        } else {
+                            RetryFrom::Reaction
+                        });
                         tracing::warn!(
                             policy          = %policy_name,
                             event_id        = %raw.id,
@@ -4034,8 +4029,7 @@ impl Delivery<'_> {
                             error           = %failure,
                             "policy dispatch failed with retryable error; backing off before retry"
                         );
-                        need_retry = true;
-                        break; // skip remaining dispatches for this attempt
+                        break;
                     }
                     Err(failure) => {
                         // Permanent error, or retryable (including a timeout) but
@@ -4043,6 +4037,12 @@ impl Delivery<'_> {
                         pending.push(identity, failure);
                     }
                 }
+                dispatches.next();
+            }
+            if matches!(retry, Some(RetryFrom::Dispatch)) {
+                resume = Some((dispatches, executed));
+            } else {
+                drop(dispatches);
             }
 
             if let Some((identity, failure)) = busy {
@@ -4092,7 +4092,7 @@ impl Delivery<'_> {
             // the held command is reached leaves the hold open: closing it there would
             // reopen it on the next busy answer, narrating a hold that never ended and
             // restarting its backoff.
-            if held_dispatch_answered || !need_retry {
+            if held_dispatch_answered || retry.is_none() {
                 if let Some(held) = hold.take() {
                     pending.hold_closed();
                     tracing::info!(
@@ -4107,13 +4107,9 @@ impl Delivery<'_> {
                 }
             }
 
-            if !need_retry {
+            if retry.is_none() {
                 self.park(global_position, raw, pending.take()).await?;
                 return Ok(executed);
-            }
-
-            if budget_starts_now {
-                attempt = 0;
             }
 
             // Exponential back-off: 100 ms, 200 ms, 400 ms, …
@@ -4208,12 +4204,10 @@ impl Delivery<'_> {
         &self,
         global_position: i64,
         raw: &PersistedEvent<Value>,
-        dispatch: Dispatch,
+        dispatch: &mut Dispatch,
     ) -> Result<(), DispatchFailure> {
         let policy_name = self.policy_name;
         let limit = self.dispatch_timeout;
-        // Read before the dispatch is moved into the call; on a timeout it is the
-        // only thing that names what the worker was waiting for.
         let aggregate = dispatch.aggregate_name();
         let started = Instant::now();
 
@@ -5681,7 +5675,7 @@ async fn execute_dispatch(
     policy_name: &str,
     global_position: i64,
     raw: &PersistedEvent<Value>,
-    dispatch: Dispatch,
+    dispatch: &mut Dispatch,
 ) -> Result<(), replay::Error> {
     let executor = executors.get(&dispatch.target()).ok_or_else(|| {
         replay::Error::invalid_input(

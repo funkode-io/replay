@@ -142,7 +142,6 @@ impl InlineProjection for NoOpProjection {
 
 /// A bulk import of `count` fat records, produced one at a time as the store pulls
 /// them: the handler never builds a `Vec`, so whatever the bulk retains is the store's.
-#[derive(Clone)]
 struct ImportFat {
     count: usize,
 }
@@ -154,7 +153,7 @@ impl replay::Aggregate for FatStream {
 
     async fn handle_stream(
         &self,
-        command: ImportFat,
+        command: &ImportFat,
         _services: &(),
     ) -> Result<BoxStream<'static, Result<FatEvent, replay::Error>>, replay::Error> {
         Ok(futures::stream::iter((0..command.count).map(|i| {

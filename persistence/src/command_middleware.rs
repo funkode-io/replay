@@ -458,7 +458,6 @@ mod tests {
         }
     }
 
-    #[derive(Clone)]
     struct Add(i64);
 
     /// Whether the command handler ran: a stopped command must never reach it.
@@ -472,7 +471,7 @@ mod tests {
 
         async fn handle(
             &self,
-            command: Self::Command,
+            command: &Self::Command,
             services: &Self::Services,
         ) -> Result<Vec<Self::Event>, Self::Error> {
             services.0.store(true, Ordering::SeqCst);

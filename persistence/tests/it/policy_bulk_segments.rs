@@ -36,7 +36,7 @@ const PROJECTION_FLUSH: usize = 2;
 /// A bulk decision of `count` records, one `Pinged` per record, whose stream returns
 /// an error in place of record `fail_at`, or waits for [`Importer`]'s services to be
 /// notified before yielding record `pause_at`.
-#[derive(Clone)]
+#[derive(Clone, Copy)]
 struct Import {
     count: usize,
     fail_at: Option<usize>,
@@ -90,7 +90,7 @@ impl Aggregate for Importer {
 
     async fn handle_stream(
         &self,
-        command: Import,
+        &command: &Import,
         release: &Arc<Notify>,
     ) -> Result<BoxStream<'static, Result<ProbeEvent, replay::Error>>, replay::Error> {
         let release = Arc::clone(release);
