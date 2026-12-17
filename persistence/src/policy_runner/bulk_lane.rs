@@ -392,7 +392,6 @@ impl BulkDelivery<'_> {
                         raw,
                         command,
                         dispatch_timeout,
-                        pending.ordinal,
                     )
                     .await;
                 match outcome {
@@ -494,7 +493,6 @@ impl BulkDelivery<'_> {
         raw: &PersistedEvent<Value>,
         dispatch: Dispatch,
         limit: Duration,
-        ordinal: usize,
     ) -> Result<(), CommandFailure> {
         let name = self.policy.name();
         let metadata = merge_dispatch_metadata(
@@ -509,12 +507,7 @@ impl BulkDelivery<'_> {
             ))
         })?;
 
-        let running = AssertUnwindSafe(session.execute(
-            dispatch,
-            metadata,
-            Box::new(|| self.policy.react_erased(raw).into_iter().nth(ordinal)),
-        ))
-        .catch_unwind();
+        let running = AssertUnwindSafe(session.execute(dispatch, metadata)).catch_unwind();
         match tokio::time::timeout(limit, running).await {
             Ok(Ok(Ok(()))) => Ok(()),
             Ok(Ok(Err(error))) => Err(CommandFailure::Dispatch(DispatchFailure::Returned(error))),

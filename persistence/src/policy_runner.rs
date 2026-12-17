@@ -116,7 +116,6 @@ trait TargetSession: Send {
         &'s mut self,
         dispatch: Dispatch,
         metadata: Metadata,
-        retry: Box<dyn FnOnce() -> Option<Dispatch> + Send + 's>,
     ) -> BoxFuture<'s, Result<(), replay::Error>>;
 }
 
@@ -143,7 +142,6 @@ where
         &'s mut self,
         dispatch: Dispatch,
         metadata: Metadata,
-        retry: Box<dyn FnOnce() -> Option<Dispatch> + Send + 's>,
     ) -> BoxFuture<'s, Result<(), replay::Error>> {
         Box::pin(async move {
             let expected_version = dispatch.expected_version();
@@ -164,38 +162,17 @@ where
                 return Ok(());
             }
 
-            let result = self
-                .cqrs
+            self.cqrs
                 .execute_cached(
                     &mut self.loaded,
                     &id,
-                    metadata.clone(),
+                    metadata,
                     command,
                     self.services,
                     expected_version,
                 )
                 .await
-                .map_err(Into::into);
-            match result {
-                Err(error) if error.kind() == replay::ErrorKind::Conflict => {
-                    let Some(dispatch) = retry() else {
-                        return Err(error);
-                    };
-                    let (id, command) = dispatch.into_parts::<A>().map_err(|_| error)?;
-                    self.cqrs
-                        .execute_cached(
-                            &mut self.loaded,
-                            &id,
-                            metadata,
-                            command,
-                            self.services,
-                            None,
-                        )
-                        .await
-                        .map_err(Into::into)
-                }
-                result => result,
-            }
+                .map_err(Into::into)
         })
     }
 }
@@ -261,8 +238,6 @@ impl<'a> ReactionSessions<'a> {
 struct SharedDispatch<'a, 's> {
     sessions: &'s mut ReactionSessions<'a>,
     target: DispatchTarget,
-    policy: &'s RegisteredPolicy,
-    ordinal: usize,
 }
 
 /// Postgres NOTIFY channel used to wake waiting policy tasks after an append.
@@ -2893,6 +2868,10 @@ impl DispatchFailure {
         matches!(self, Self::Returned(e) if e.kind() == replay::ErrorKind::Busy)
     }
 
+    fn conflict(&self) -> bool {
+        matches!(self, Self::Returned(error) if error.kind() == replay::ErrorKind::Conflict)
+    }
+
     /// A timeout is retryable by construction: the runner has no evidence the
     /// command cannot succeed, only that it did not succeed in time.
     fn retryable(&self) -> bool {
@@ -3495,6 +3474,10 @@ impl PendingFailures {
         attempt.in_flight = None;
     }
 
+    fn resume(&self, number: u32) {
+        self.lock().number = number;
+    }
+
     /// A hold on a busy command opened at `since`.
     fn hold_opened(&self, since: Instant) {
         self.lock().held_since = Some(since);
@@ -4062,10 +4045,9 @@ impl Delivery<'_> {
     /// that *panics* is absorbed one level out, in [`Self::react_to_event`], which
     /// is the only failure this function cannot observe.
     ///
-    /// Parking happens once the delivery settles, not as each attempt produces a
-    /// failure: a retryable command forces another attempt for its siblings too,
-    /// and a permanently failing sibling would otherwise be parked once per
-    /// attempt (funkode-io/replay#209). What is parked is the settling attempt's outcome.
+    /// A shared conflict resumes at the failed dispatch with a fresh load. Other
+    /// retries restart the reaction. Parking waits for settlement so a permanent
+    /// failure is recorded only once (funkode-io/replay#209).
     /// The attempt's failures are buffered in `pending`, which belongs to
     /// [`Self::react_to_event`]: a panic in a later dispatch settles the delivery
     /// from out there, and the failures before it are parked rather than lost to
@@ -4099,27 +4081,32 @@ impl Delivery<'_> {
         let policy_name = self.policy_name;
         let mut attempt = 0;
         let mut hold: Option<Hold> = None;
+        let mut retry_shared_at = None;
+        let mut sessions = ReactionSessions::default();
+        let mut executed = 0usize;
         loop {
-            pending.begin(attempt);
-            let dispatches = policy.react_erased(raw);
-            let mut dispatches = dispatches.into_iter();
-            let mut ordinal = 0;
-            let mut sessions = ReactionSessions::default();
-            let mut executed = 0usize;
+            let resume_at = retry_shared_at.take();
+            if resume_at.is_some() {
+                pending.resume(attempt);
+            } else {
+                pending.begin(attempt);
+                executed = 0;
+            }
+            let mut dispatches = policy.react_erased(raw).into_iter();
+            let mut ordinal = resume_at.unwrap_or(0);
+            let mut next = dispatches.nth(ordinal);
             let mut need_retry = false;
             let mut busy = None;
             // Whether the dispatch the hold is on came back with anything but busy.
             let mut held_dispatch_answered = false;
-            // Whether the held command's first answer out of busy was a transient
-            // failure, which starts the retry budget afresh from there.
-            let mut budget_starts_now = false;
 
-            while let Some(dispatch) = dispatches.next() {
+            while let Some(dispatch) = next {
                 let identity = DispatchIdentity::of(ordinal, &dispatch);
                 pending.dispatching(identity.clone());
                 let target = DispatchTarget::of(&dispatch).into_owned();
                 // Scan the existing reaction buffer to avoid a second, unbounded target index.
-                let share_load = sessions.position(&target).is_some()
+                let share_load = resume_at == Some(ordinal)
+                    || sessions.position(&target).is_some()
                     || dispatches
                         .as_slice()
                         .iter()
@@ -4131,11 +4118,8 @@ impl Delivery<'_> {
                     share_load.then_some(SharedDispatch {
                         sessions: &mut sessions,
                         target,
-                        policy,
-                        ordinal,
                     }),
                 );
-                ordinal += 1;
                 // Inside a hold, a dispatch is raced against the worker standing down
                 // as the backoff is: a stand-down that waited for the dispatch could
                 // still advance the event, or park it, for a worker no longer leading.
@@ -4164,27 +4148,6 @@ impl Delivery<'_> {
                     }
                     Err(failure) if failure.busy() => {
                         busy = Some((identity, failure));
-                        break; // the reaction is tried again whole, like a retry
-                    }
-                    // Out of busy into a transient failure: the budget is the held
-                    // command's from here, whatever its siblings spent of it while it
-                    // was held — they ran every attempt, and it was reached only on
-                    // the ones they left it (ADR-0036: a fresh budget once it answers
-                    // anything else).
-                    Err(failure) if answers_the_hold && failure.retryable() => {
-                        tracing::warn!(
-                            policy          = %policy_name,
-                            event_id        = %raw.id,
-                            global_position,
-                            attempt,
-                            aggregate       = identity.aggregate_name,
-                            target          = %identity.target_stream_id,
-                            error           = %failure,
-                            "held policy dispatch is no longer busy but failed with a retryable \
-                             error; backing off before retry with a fresh budget"
-                        );
-                        need_retry = true;
-                        budget_starts_now = true;
                         break;
                     }
                     Err(failure) if failure.declined() => {
@@ -4198,7 +4161,16 @@ impl Delivery<'_> {
                             "policy dispatch declined by aggregate business rule; advancing cursor"
                         );
                     }
-                    Err(failure) if failure.retryable() && attempt < MAX_DISPATCH_RETRIES => {
+                    Err(failure)
+                        if failure.retryable()
+                            && (answers_the_hold || attempt < MAX_DISPATCH_RETRIES) =>
+                    {
+                        if answers_the_hold {
+                            attempt = 0;
+                        }
+                        if share_load && failure.conflict() {
+                            retry_shared_at = Some(ordinal);
+                        }
                         tracing::warn!(
                             policy          = %policy_name,
                             event_id        = %raw.id,
@@ -4218,9 +4190,13 @@ impl Delivery<'_> {
                         pending.push(identity, failure);
                     }
                 }
+                ordinal += 1;
+                next = dispatches.next();
             }
 
-            drop(sessions);
+            if retry_shared_at.is_none() {
+                sessions = ReactionSessions::default();
+            }
 
             if let Some((identity, failure)) = busy {
                 // Whatever this attempt buffered is dropped with it when the next one
@@ -4287,10 +4263,6 @@ impl Delivery<'_> {
             if !need_retry {
                 self.park(global_position, raw, pending.take()).await?;
                 return Ok(executed);
-            }
-
-            if budget_starts_now {
-                attempt = 0;
             }
 
             // Exponential back-off: 100 ms, 200 ms, 400 ms, …
@@ -4402,25 +4374,13 @@ impl Delivery<'_> {
                 .with_context("aggregate", dispatch.aggregate_name())
         })?;
 
-        let Some(SharedDispatch {
-            sessions,
-            target,
-            policy,
-            ordinal,
-        }) = shared
-        else {
+        let Some(SharedDispatch { sessions, target }) = shared else {
             return executor.execute(self.cqrs, dispatch, metadata).await;
         };
 
         let previous = sessions.take(&target);
         let mut session = previous.unwrap_or_else(|| executor.session(self.cqrs));
-        session
-            .execute(
-                dispatch,
-                metadata,
-                Box::new(|| policy.react_erased(raw).into_iter().nth(ordinal)),
-            )
-            .await?;
+        session.execute(dispatch, metadata).await?;
         sessions.keep(target, session);
         Ok(())
     }
