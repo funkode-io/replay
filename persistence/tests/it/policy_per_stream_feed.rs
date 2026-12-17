@@ -219,12 +219,19 @@ async fn a_streams_events_are_delivered_in_its_own_order_postgres_test() {
     // contends with first is the other streams.
     let tags: Vec<(String, String)> = (0..EVENTS)
         .flat_map(|event| {
-            (0..STREAMS)
-                .map(move |stream| (format!("ordered-{stream}"), format!("{stream}-{event}")))
+            (0..STREAMS).map(move |stream| {
+                (
+                    format!("urn:probe:ordered-{stream}"),
+                    format!("{stream}-{event}"),
+                )
+            })
         })
         .collect();
-    let appended =
-        futures::future::join_all(tags.iter().map(|(stream, tag)| harness.ping(stream, tag))).await;
+    let appended = futures::future::join_all(
+        tags.iter()
+            .map(|(id, tag)| harness.ping_of_type("Probe", id, tag)),
+    )
+    .await;
 
     // What order the race actually produced, per stream. Not the order the tags are
     // numbered in: appends contending for one stream's row are granted it in an order

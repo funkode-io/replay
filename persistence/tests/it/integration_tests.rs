@@ -5976,6 +5976,7 @@ impl replay::Event for ImportEvent {
 #[derive(Clone, Serialize, Deserialize, Debug, Urn)]
 struct ImportUrn(Urn);
 
+#[derive(Clone)]
 enum ImportCommand {
     ImportRows { count: u64 },
 }

@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 use sqlx::{postgres::PgPoolOptions, AssertSqlSafe, Executor, PgPool, Row};
 
 use replay_macros::define_aggregate;
-use replay_persistence::{Cqrs, PostgresEventStore};
+use replay_persistence::{Cqrs, EventStore, PostgresEventStore};
 
 use crate::common;
 use common::migrations::{self, through as migrations_through, MIGRATOR};
@@ -356,20 +356,23 @@ async fn concurrent_appends_to_one_stream_leave_no_hole_postgres_test() {
     let (pool, _container) = start_pool().await;
     MIGRATOR.run(&pool).await.expect("migrations must succeed");
 
-    let cqrs = Cqrs::new(PostgresEventStore::new(pool.clone()));
+    let store = PostgresEventStore::new(pool.clone());
     let ledger = LedgerUrn::new("contended").unwrap();
-    // Create the stream first: racing to create it is a different question — who wins the
-    // primary key — and is pinned in `stream_creation_race` (funkode-io/replay#232).
-    append(&cqrs, &ledger, LedgerCommand::Add { amount: 1.0 }).await;
-
-    let racers: Vec<_> = (0..RACERS)
-        .map(|_| {
-            let cqrs = cqrs.clone();
-            let ledger = ledger.clone();
-            tokio::spawn(
-                async move { append(&cqrs, &ledger, LedgerCommand::Add { amount: 1.0 }).await },
+    let append = |store: PostgresEventStore, id: LedgerUrn| async move {
+        store
+            .store_events::<Ledger>(
+                &id,
+                "Ledger".into(),
+                replay::Metadata::default(),
+                &[LedgerEvent::Added { amount: 1.0 }],
+                None,
             )
-        })
+            .await
+            .expect("each unconditional append must commit");
+    };
+    append(store.clone(), ledger.clone()).await;
+    let racers: Vec<_> = (0..RACERS)
+        .map(|_| tokio::spawn(append(store.clone(), ledger.clone())))
         .collect();
     for racer in racers {
         racer.await.expect("every append must finish");

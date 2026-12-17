@@ -36,7 +36,6 @@ pub struct Dispatch {
     target_stream_id: Urn,
     command_name: &'static str,
     payload: ErasedPair,
-    expected_version: Option<i64>,
     metadata: Option<Metadata>,
 }
 
@@ -61,7 +60,6 @@ impl Dispatch {
             target_stream_id: id.clone().into(),
             command_name: std::any::type_name::<A::Command>(),
             payload: Box::new((id, command)),
-            expected_version: None,
             metadata: None,
         }
     }
@@ -146,7 +144,6 @@ impl Dispatch {
             target_stream_id,
             command_name,
             payload,
-            expected_version,
             metadata,
         } = self;
         match payload.downcast::<(A::StreamId, A::Command)>() {
@@ -157,15 +154,9 @@ impl Dispatch {
                 target_stream_id,
                 command_name,
                 payload,
-                expected_version,
                 metadata,
             }),
         }
-    }
-
-    /// The optimistic-concurrency version the command is to be executed under.
-    pub fn expected_version(&self) -> Option<i64> {
-        self.expected_version
     }
 
     /// The user-defined metadata attached by [`Dispatch::with_metadata`], before
@@ -183,7 +174,6 @@ impl fmt::Debug for Dispatch {
             .field("aggregate", &self.aggregate_name)
             .field("command", &self.command_name)
             .field("target_stream_id", &self.target_stream_id.to_string())
-            .field("expected_version", &self.expected_version)
             .finish_non_exhaustive()
     }
 }
@@ -323,7 +313,6 @@ mod tests {
 
         assert_eq!(recovered_id, &account());
         assert_eq!(command, "freeze");
-        assert_eq!(dispatch.expected_version(), None);
         assert!(dispatch.metadata().is_none());
     }
 
@@ -392,7 +381,6 @@ mod tests {
         assert!(rendered.contains("Account"), "{rendered}");
         assert!(rendered.contains("String"), "{rendered}");
         assert!(rendered.contains("urn:account:42"), "{rendered}");
-        assert!(rendered.contains("expected_version"), "{rendered}");
         assert!(
             !rendered.contains("freeze"),
             "the payload must not be printed: {rendered}"

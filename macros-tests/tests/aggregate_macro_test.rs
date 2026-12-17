@@ -1070,6 +1070,7 @@ mod tests {
 
         define_aggregate! {
             FileProcessor {
+                command_clone: false,
                 state: {
                     processed_content: String,
                     file_count: usize,
@@ -1153,6 +1154,7 @@ mod tests {
         // mpsc::Receiver is Send but NOT Sync
         define_aggregate! {
             StreamProcessor {
+                command_clone: false,
                 state: {
                     messages_received: usize,
                 },

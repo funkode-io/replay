@@ -225,7 +225,14 @@ where
                 return Ok(());
             }
 
-            InlineProjection::handle(self, conn, &typed).await
+            match InlineProjection::handle(self, conn, &typed).await {
+                // In memory the triggering append has already committed. A nested
+                // append's conflict must never cause that command to run again.
+                Err(error) if crate::error::is_version_conflict(&error) => {
+                    Err(error.with_operation("inline_projection"))
+                }
+                result => result,
+            }
         })
     }
 }

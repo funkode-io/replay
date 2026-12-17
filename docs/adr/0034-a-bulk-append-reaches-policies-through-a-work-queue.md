@@ -65,7 +65,8 @@ mark and their work rows. Every event of a bulk execution is stamped `lane = bul
   commands. The error is returned to the caller. Every middleware's `before_commit` is
   asked once per segment.
 - **The expected version is checked against the stream's head before the first segment
-  only.** Another writer may append to the stream between segments.
+  only.** Superseded by [ADR-0037](0037-append-at-the-hydrated-stream-version.md),
+  which checks every segment.
 
 The fan-out happens at the append. One statement joins the transaction's bulk events to
 `policy_bulk_registrations` and inserts a row into

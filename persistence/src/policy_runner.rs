@@ -77,7 +77,7 @@ where
     A: Aggregate + 'static,
     A::Error: Into<replay::Error>,
     A::StreamId: 'static,
-    A::Command: 'static,
+    A::Command: Clone + 'static,
     A::Services: Send + Sync + 'static,
 {
     fn execute<'a>(
@@ -87,13 +87,12 @@ where
         metadata: Metadata,
     ) -> BoxFuture<'a, Result<(), replay::Error>> {
         Box::pin(async move {
-            let expected_version = dispatch.expected_version();
             let (id, command) = dispatch.into_parts::<A>().map_err(|_| {
                 replay::Error::internal("policy dispatch payload type mismatch")
                     .with_operation("policy_execute")
             })?;
 
-            cqrs.execute::<A>(&id, metadata, command, &self.services, expected_version)
+            cqrs.execute::<A>(&id, metadata, command, &self.services, None)
                 .await
                 .map(|_| ())
                 .map_err(Into::into)
@@ -184,7 +183,7 @@ impl PolicyRunnerBuilder {
         A: Aggregate + 'static,
         A::Error: Into<replay::Error>,
         A::StreamId: 'static,
-        A::Command: 'static,
+        A::Command: Clone + 'static,
         A::Services: Send + Sync + 'static,
     {
         self.executors

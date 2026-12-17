@@ -152,7 +152,7 @@ define_aggregate! {
         },
         commands: {
             Ping { tag: String },
-            Import { tags: Vec<String> },
+            Import { tags: Arc<[String]> },
             Echo { tag: String },
             Refuse { reason: String },
             Flake { reason: String },
@@ -195,7 +195,8 @@ impl replay::Aggregate for Probe {
             ProbeCommand::Ping { tag } => Ok(vec![ProbeEvent::Pinged { tag }]),
             // One `Pinged` per tag: a bulk decision, for `execute_bulk` to append.
             ProbeCommand::Import { tags } => Ok(tags
-                .into_iter()
+                .iter()
+                .cloned()
                 .map(|tag| ProbeEvent::Pinged { tag })
                 .collect()),
             ProbeCommand::Echo { tag } => Ok(vec![ProbeEvent::Echoed { tag }]),
@@ -749,7 +750,7 @@ impl PolicyDaemonHarness {
                 &id,
                 replay::Metadata::new(serde_json::json!({ PING_MARKER_KEY: marker })),
                 ProbeCommand::Import {
-                    tags: tags.to_vec(),
+                    tags: Arc::from(tags),
                 },
                 &(),
                 None,

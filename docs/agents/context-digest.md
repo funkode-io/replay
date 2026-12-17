@@ -1,9 +1,8 @@
 # Context digest: replay
 
-<!-- built from 453146b fingerprint 4a74dd82d392e768 on 2026-12-15; refresh: run the context-digest skill -->
+<!-- built from 69edd76 fingerprint 99d58c0849288900 on 2026-12-17; refresh: run the context-digest skill -->
 
-A map, not a summary: one line per term, decision, section and tunable, each pointing at
-the source. Read this, then only the sections your ticket touches.
+Read this first, then the sections your ticket touches.
 
 ## Read this first
 
@@ -35,7 +34,7 @@ the source. Read this, then only the sections your ticket touches.
 | `es/src/policy.rs` | 6 | `Policy`, `AggregatePolicy`, `TargetedCommand` | `es/tests/policy_declared_in_core.rs`, `single_target_policy.rs` |
 | `es/src/dispatch.rs`, `observed_event.rs`, `metadata.rs`, `event.rs` | 22 | `Dispatch`, `ObservedEvent`, `Metadata`, `Event` | `es/tests/metadata_allocations.rs` |
 | `macros/src/lib.rs`, `define_aggregate_macro.rs`, `merge_events_macro.rs` | 42 | `#[derive(Urn)]`, `define_aggregate!`, `query_events!` | `macros-tests/tests/*.rs`, `wasm.rs` |
-| `persistence/src/cqrs.rs` | 32 | `Cqrs`: `execute`, `execute_bulk`, compaction, deletion entry points | `persistence/tests/it/` |
+| `persistence/src/cqrs.rs` | 28 | `Cqrs`, optimistic locking, compaction | `persistence/tests/it/` |
 | `persistence/src/command_middleware.rs` | 53 | Command middleware, commit gate, Busy | `it/command_middleware.rs`, `command_middleware_allocations.rs` |
 | `persistence/src/store.rs`, `filters.rs`, `stream_scope.rs`, `persisted_event.rs` | 42 | `EventStore`, `StreamFilter`, `StreamScope`, `PersistedEvent` | `it/bounded_queries.rs`, `read_path_allocations.rs` |
 | `persistence/src/infrastructure/postgres.rs` | 91 | The Postgres store: append, hydrate, compact, locks | `it/integration_tests.rs`, `event_*.rs`, `stream_*.rs` |
@@ -147,6 +146,7 @@ Numbers 0018 and 0021 are each used twice; cite by file name.
 - [ADR-0034](../adr/0034-a-bulk-append-reaches-policies-through-a-work-queue.md) A bulk append reaches Policies through a work queue. Accepted 2026-11-05; decides #288.
 - [ADR-0035](../adr/0035-a-command-passes-through-middleware-before-it-runs-and-before-it-commits.md) A command passes through middleware before it runs and before it commits. Accepted; decides #308.
 - [ADR-0036](../adr/0036-a-busy-command-is-held-not-dead-lettered.md) A busy command is held, not dead-lettered. Accepted; the runner half of #308.
+- [ADR-0037](../adr/0037-append-at-the-hydrated-stream-version.md) Append at the hydrated version. Amends 0034.
 
 ## README map
 
@@ -194,7 +194,7 @@ Numbers 0018 and 0021 are each used twice; cite by file name.
 
 - `origin` (`carlos-verdes/replay`) has issues disabled: every `gh` call needs `--repo funkode-io/replay` (`docs/agents/issue-tracker.md`).
 - `CLAUDE.md` symlinks `AGENTS.md`: edit `AGENTS.md` only.
-- The next ADR number is 0037; 0018 and 0021 are each taken twice, so link by file name.
+- The next ADR number is 0038; 0018 and 0021 are each taken twice, so link by file name.
 - Migrations are numbered independently of ADRs (`persistence/tests/migrations/0034_…` is not ADR-0034) and live under `tests/`, where consumers copy them from (README, Migrations).
 - A zero `REPLAY_STREAM_LOCK_WAIT_MS` disables the bound; a zero `REPLAY_DISPATCH_TIMEOUT_MS` keeps the 30 s default (README, Stream lock wait).
 - `REPLAY_BLOCKED_WARN_AFTER_SECS` and the `Blocked` status are gone; README names them only to say so.

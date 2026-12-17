@@ -142,6 +142,7 @@ impl InlineProjection for NoOpProjection {
 
 /// A bulk import of `count` fat records, produced one at a time as the store pulls
 /// them: the handler never builds a `Vec`, so whatever the bulk retains is the store's.
+#[derive(Clone)]
 struct ImportFat {
     count: usize,
 }

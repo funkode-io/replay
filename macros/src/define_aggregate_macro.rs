@@ -11,6 +11,7 @@ pub struct AggregateDefinition {
     pub namespace: Option<syn::LitStr>,
     pub state_fields: Vec<Field>,
     pub commands: Vec<CommandVariant>,
+    pub command_clone: bool,
     pub events: Vec<EventVariant>,
     pub base_service_traits: Vec<syn::Path>,
     pub service_functions: Vec<ServiceFunction>,
@@ -47,6 +48,7 @@ impl Parse for AggregateDefinition {
         let mut namespace = None;
         let mut state_fields = Vec::new();
         let mut commands = Vec::new();
+        let mut command_clone = true;
         let mut events = Vec::new();
         let mut base_service_traits = Vec::new();
         let mut service_functions = Vec::new();
@@ -56,6 +58,7 @@ impl Parse for AggregateDefinition {
             content.parse::<Token![:]>()?;
 
             match section_name.to_string().as_str() {
+                "command_clone" => command_clone = content.parse::<syn::LitBool>()?.value(),
                 "namespace" => {
                     namespace = Some(content.parse()?);
                 }
@@ -252,7 +255,7 @@ impl Parse for AggregateDefinition {
                         _ => {
                             return Err(syn::Error::new_spanned(
                                 section_name,
-                                "Expected 'state', 'commands', 'events', or 'service'",
+                                "Expected 'namespace', 'state', 'command_clone', 'commands', 'events', or 'service'",
                             ));
                         }
                     }
@@ -270,6 +273,7 @@ impl Parse for AggregateDefinition {
             namespace,
             state_fields,
             commands,
+            command_clone,
             events,
             base_service_traits,
             service_functions,

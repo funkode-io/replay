@@ -36,6 +36,7 @@ const PROJECTION_FLUSH: usize = 2;
 /// A bulk decision of `count` records, one `Pinged` per record, whose stream returns
 /// an error in place of record `fail_at`, or waits for [`Importer`]'s services to be
 /// notified before yielding record `pause_at`.
+#[derive(Clone)]
 struct Import {
     count: usize,
     fail_at: Option<usize>,
@@ -332,6 +333,64 @@ async fn an_inline_projection_sees_each_segment_inside_its_transaction_postgres_
     harness.shutdown().await;
 }
 
+async fn pause_after_first_segment(
+    harness: &PolicyDaemonHarness,
+    cqrs: &Cqrs<PostgresEventStore>,
+    stream: &ProbeUrn,
+) -> (tokio::task::JoinHandle<replay::Result<()>>, Arc<Notify>) {
+    let release = Arc::new(Notify::new());
+    let bulk = tokio::spawn({
+        let (cqrs, stream, release) = (cqrs.clone(), stream.clone(), Arc::clone(&release));
+        async move {
+            cqrs.execute_bulk::<Importer>(
+                &stream,
+                replay::Metadata::default(),
+                Import {
+                    pause_at: Some(SEGMENT),
+                    ..Import::of(2 * SEGMENT)
+                },
+                &release,
+                None,
+            )
+            .await
+            .map(|_| ())
+        }
+    });
+
+    harness
+        .observe("the bulk's first segment to commit", || async {
+            (events_in(harness, stream).await == SEGMENT as i64).then_some(())
+        })
+        .await;
+
+    (bulk, release)
+}
+
+#[tokio::test]
+async fn a_write_between_segments_stops_the_bulk_without_replaying_commits_postgres_test() {
+    let harness = PolicyDaemonHarness::start("bulk_segment_race", |builder, policy| {
+        builder.register_policy_fn::<ProbeEvent, _>(policy, bulk(), |_| vec![])
+    })
+    .await;
+    let cqrs = segmented(&harness).await;
+    let stream = importer("contended-import");
+    let (bulk, release) = pause_after_first_segment(&harness, &cqrs, &stream).await;
+    cqrs.execute::<Importer>(
+        &stream,
+        replay::Metadata::default(),
+        Import::of(1),
+        &release,
+        None,
+    )
+    .await
+    .unwrap();
+    release.notify_one();
+    let error = bulk.await.unwrap().unwrap_err();
+    assert_eq!(error.kind(), replay::ErrorKind::Conflict);
+    assert_eq!(events_in(&harness, &stream).await, SEGMENT as i64 + 1);
+    harness.shutdown().await;
+}
+
 /// While a bulk execution waits between segments, an online command on an unrelated
 /// stream is delivered to its online Policy: the bulk holds no transaction open between
 /// segments, so nothing holds back the online feed.
@@ -359,30 +418,7 @@ async fn an_online_policy_delivers_while_a_bulk_is_between_segments_postgres_tes
 
     let cqrs = segmented(&harness).await;
     let stream = importer("paused-import");
-    let release = Arc::new(Notify::new());
-    let bulk = tokio::spawn({
-        let (cqrs, stream, release) = (cqrs.clone(), stream.clone(), Arc::clone(&release));
-        async move {
-            cqrs.execute_bulk::<Importer>(
-                &stream,
-                replay::Metadata::default(),
-                Import {
-                    pause_at: Some(SEGMENT),
-                    ..Import::of(2 * SEGMENT)
-                },
-                &release,
-                None,
-            )
-            .await
-            .map(|_| ())
-        }
-    });
-
-    harness
-        .observe("the bulk's first segment to commit", || async {
-            (events_in(&harness, &stream).await == SEGMENT as i64).then_some(())
-        })
-        .await;
+    let (bulk, release) = pause_after_first_segment(&harness, &cqrs, &stream).await;
 
     let online = harness.ping("online-source", "online").await;
     let echo = ProbeUrn::new("echo-online-source").expect("a valid URN NSS");

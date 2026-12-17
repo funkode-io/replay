@@ -13,7 +13,7 @@ use uuid::Uuid;
 use crate::inline_projection::ErasedInlineProjection;
 use crate::{
     CommitGate, CompactionOutcome, EventSink, EventStore, InlineProjection, PersistedEvent,
-    StreamFilter,
+    StreamFilter, StreamHead,
 };
 use replay::{Compactable, Event, ObservedEvent};
 
@@ -165,6 +165,12 @@ impl InMemoryEventStore {
     }
 }
 
+fn live_head(last: Option<&PositionedEvent>) -> StreamHead {
+    last.filter(|(_, event)| event.aggregate_version.is_none())
+        .map(|(_, event)| StreamHead::of(event))
+        .unwrap_or_default()
+}
+
 impl InMemoryEventStore {
     /// The watermark test shared by `needs_compaction` and `streams_needing_compaction_page`: has the live head
     /// (max version among un-archived events, `0` if none) moved past the version
@@ -178,13 +184,7 @@ impl InMemoryEventStore {
         let Some(stream) = events.get(stream_id) else {
             return false;
         };
-        let head = stream
-            .iter()
-            .filter(|(_, e)| e.aggregate_version.is_none())
-            .map(|(_, e)| e.version)
-            .max()
-            .unwrap_or(0);
-        head > watermarks.get(stream_id).copied().unwrap_or(0)
+        live_head(stream.last()).version > watermarks.get(stream_id).copied().unwrap_or(0)
     }
 }
 
@@ -195,6 +195,18 @@ impl Default for InMemoryEventStore {
 }
 
 impl EventStore for InMemoryEventStore {
+    async fn stream_head<S: replay::EventStream>(
+        &self,
+        id: &S::StreamId,
+    ) -> Result<StreamHead, replay::Error> {
+        let store = self.events.read().unwrap();
+        Ok(live_head(
+            store
+                .get(&id.clone().into())
+                .and_then(|stream| stream.last()),
+        ))
+    }
+
     async fn store_events_stream<S, ES, Sink, Gate>(
         &self,
         stream_id: &S::StreamId,
@@ -211,29 +223,16 @@ impl EventStore for InMemoryEventStore {
         Sink: EventSink<S::Event> + Send,
         Gate: CommitGate,
     {
+        let staged_from = self.stream_head::<S>(stream_id).await?;
+        let mut last_version = staged_from.version;
         let stream_id: Urn = stream_id.clone().into();
 
-        // Determine the starting version and check optimistic concurrency once, up front
-        // (mirrors the Postgres "check expected_version at the head of the transaction").
-        let mut last_version = {
-            let store = self.events.read().unwrap();
-            store
-                .get(&stream_id)
-                .map(|events| {
-                    events
-                        .iter()
-                        .rfind(|(_, e)| e.aggregate_version.is_none())
-                        .map(|(_, e)| e.version)
-                        .unwrap_or(0)
-                })
-                .unwrap_or(0)
-        };
-
-        // The head the staged versions are numbered from; rechecked when they are published.
-        let staged_from = last_version;
-
         if let Some(expected_version) = expected_version {
-            if last_version != expected_version {
+            if last_version != expected_version
+                || sink
+                    .expected_head_id()
+                    .is_some_and(|id| Some(id) != staged_from.event)
+            {
                 return Err(crate::concurrency_error(
                     stream_id.clone(),
                     expected_version,
@@ -303,19 +302,12 @@ impl EventStore for InMemoryEventStore {
             let mut store = self.events.write().unwrap();
             let mut next_position = self.next_position.write().unwrap();
             let stream = store.entry(stream_id.clone()).or_default();
-            // The producer and the gate both await, so another append to this stream may have
-            // published since the head was read. Publishing now would repeat its versions:
-            // reject the stale append instead, as a version conflict.
-            let head = stream
-                .iter()
-                .rfind(|(_, e)| e.aggregate_version.is_none())
-                .map(|(_, e)| e.version)
-                .unwrap_or(0);
+            let head = live_head(stream.last());
             if head != staged_from {
                 return Err(crate::concurrency_error(
                     stream_id.clone(),
-                    expected_version.unwrap_or(staged_from),
-                    head,
+                    staged_from.version,
+                    head.version,
                 ));
             }
             // Record the stream's type so `ForStreamTypes` filters can be evaluated per-event;
@@ -406,73 +398,48 @@ impl EventStore for InMemoryEventStore {
     {
         let stream_id: Urn = aggregate.get_id().clone().into();
 
-        // 1. Collect current live events and the stream head while holding the read
-        //    lock (brief, sync). Deriving the watermark head from this same snapshot —
-        //    rather than re-reading after the `compacted_events` await — ensures the
-        //    `AlreadyCompacted` branch never advances the watermark past an event that
-        //    was appended concurrently and therefore never folded.
-        //    Wrap the events in a TryStream so that compacted_events can process them
-        //    without assuming an in-memory slice is available.
-        let (stream_exists, head, current_events): (bool, i64, Vec<A::Event>) = {
+        // Archiving leaves event data at the same indices. Only the live suffix changes.
+        let (live, head) = {
             let store = self.events.read().unwrap();
-            match store.get(&stream_id) {
-                None => (false, 0, Vec::new()),
-                Some(stream) => {
-                    let head = stream
-                        .iter()
-                        .filter(|(_, e)| e.aggregate_version.is_none())
-                        .map(|(_, e)| e.version)
-                        .max()
-                        .unwrap_or(0);
-                    let events = stream
-                        .iter()
-                        .filter(|(_, e)| e.aggregate_version.is_none())
-                        .map(|(_, e)| {
-                            serde_json::from_value::<A::Event>(e.data.clone())
-                                .map_err(crate::deser_error)
-                        })
-                        .collect::<Result<Vec<_>, _>>()?;
-                    (true, head, events)
-                }
-            }
+            let stream = store.get(&stream_id).ok_or_else(|| {
+                replay::Error::not_found("Stream not found")
+                    .with_operation("compact")
+                    .with_context("stream_id", stream_id.to_string())
+            })?;
+            let start = stream.partition_point(|(_, event)| event.aggregate_version.is_some());
+            (start..stream.len(), live_head(stream.last()))
         };
+        let events = futures::stream::iter(live.map(|index| {
+            let data = self.events.read().unwrap()[&stream_id][index]
+                .1
+                .data
+                .clone();
+            serde_json::from_value::<A::Event>(data).map_err(crate::deser_error)
+        }));
+        let decision = aggregate.compacted_events(events).await?;
 
-        let event_stream =
-            futures::stream::iter(current_events.into_iter().map(Ok::<_, replay::Error>));
-        let compacted = match aggregate.compacted_events(event_stream).await? {
-            replay::Compaction::Rewrite(events) => events,
-            replay::Compaction::AlreadyCompacted => {
-                // The author reports the live stream is already minimal: write nothing, but
-                // settle the watermark at the snapshot head so `needs_compaction` skips this
-                // stream until a new event is appended. Using the head from the fold snapshot
-                // (not a fresh read) avoids advancing past a concurrently appended, unfolded
-                // event. A stream that does not exist is still a NotFound.
-                if !stream_exists {
-                    return Err(replay::Error::not_found("Stream not found")
-                        .with_operation("compact")
-                        .with_context("stream_id", stream_id.to_string()));
-                }
+        {
+            let mut store = self.events.write().unwrap();
+            let stream = store
+                .get_mut(&stream_id)
+                .expect("in-memory streams are never deleted");
+            let now = live_head(stream.last());
+            if now != head {
+                return Err(crate::concurrency_error(
+                    stream_id,
+                    head.version,
+                    now.version,
+                ));
+            }
+            let replay::Compaction::Rewrite(compacted) = decision else {
                 self.last_compacted_version
                     .write()
                     .unwrap()
-                    .insert(stream_id.clone(), head);
+                    .insert(stream_id, head.version);
                 return Ok(CompactionOutcome::Skipped);
-            }
-        };
+            };
 
-        // 2. Determine the next archive version number and archive all current events.
-        {
-            let mut store = self.events.write().unwrap();
             let mut next_position = self.next_position.write().unwrap();
-
-            if !store.contains_key(&stream_id) {
-                return Err(replay::Error::not_found("Stream not found")
-                    .with_operation("compact")
-                    .with_context("stream_id", stream_id.to_string()));
-            }
-
-            let stream = store.entry(stream_id.clone()).or_default();
-
             let next_version: i32 = stream
                 .iter()
                 .filter_map(|(_, e)| e.aggregate_version)
@@ -700,13 +667,18 @@ mod tests {
     struct SnapshotStream {
         id: BankAccountUrn,
         total: i64,
+        pause_after_fold: bool,
     }
 
     impl WithId for SnapshotStream {
         type StreamId = BankAccountUrn;
 
         fn with_id(id: Self::StreamId) -> Self {
-            SnapshotStream { id, total: 0 }
+            SnapshotStream {
+                id,
+                total: 0,
+                pause_after_fold: false,
+            }
         }
 
         fn get_id(&self) -> &Self::StreamId {
@@ -750,6 +722,9 @@ mod tests {
             events: impl futures::TryStream<Ok = Self::Event, Error = replay::Error> + Send,
         ) -> replay::Result<replay::Compaction<Self::Event>> {
             let all: Vec<SnapshotEvent> = events.try_collect().await?;
+            if self.pause_after_fold {
+                tokio::task::yield_now().await;
+            }
             // Already minimal: a lone Snapshot and nothing else.
             if matches!(all.as_slice(), [SnapshotEvent::Snapshot { .. }]) {
                 return Ok(replay::Compaction::AlreadyCompacted);
@@ -854,6 +829,31 @@ mod tests {
     }
 
     // ── compact tests ────────────────────────────────────────────────────────
+
+    #[tokio::test]
+    async fn compaction_refolds_a_write_that_arrived_before_the_rewrite() {
+        let cqrs = crate::Cqrs::new(InMemoryEventStore::new());
+        let id = make_stream_id("racing-compaction");
+        add_snapshot_events(cqrs.store(), &id, &[SnapshotEvent::Bumped]).await;
+        let mut aggregate = SnapshotStream::with_id(id.clone());
+        aggregate.pause_after_fold = true;
+        let mut compact = std::pin::pin!(cqrs.compact(&aggregate, replay::Metadata::default()));
+        assert!(futures::poll!(&mut compact).is_pending());
+        add_snapshot_events(cqrs.store(), &id, &[SnapshotEvent::Bumped]).await;
+
+        assert_eq!(
+            compact.await.unwrap(),
+            CompactionOutcome::Compacted { archive_version: 1 }
+        );
+        assert_eq!(
+            cqrs.fetch_aggregate::<SnapshotStream>(&id)
+                .await
+                .unwrap()
+                .total,
+            2
+        );
+        assert!(!cqrs.needs_compaction::<SnapshotStream>(&id).await.unwrap());
+    }
 
     #[tokio::test]
     async fn test_compact_reduces_live_events() {

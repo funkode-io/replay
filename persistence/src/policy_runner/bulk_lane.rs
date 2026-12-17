@@ -114,7 +114,7 @@ where
     A: Aggregate + 'static,
     A::Error: Into<replay::Error>,
     A::StreamId: 'static,
-    A::Command: 'static,
+    A::Command: Clone + 'static,
     A::Services: Send + Sync + 'static,
 {
     fn execute<'s>(
@@ -123,36 +123,15 @@ where
         metadata: Metadata,
     ) -> BoxFuture<'s, Result<(), replay::Error>> {
         Box::pin(async move {
-            let expected_version = dispatch.expected_version();
             let (id, command) = dispatch.into_parts::<A>().map_err(|_| {
                 replay::Error::internal("policy dispatch payload type mismatch")
                     .with_operation("policy_bulk_execute")
             })?;
 
-            // A command that names the version it expects is decided as `execute` decides
-            // it — on the stream at that version — so it is never served from the cache,
-            // and the cached instance is dropped: this command may move the stream.
-            if expected_version.is_some() {
-                self.loaded = None;
-                self.cqrs
-                    .execute::<A>(&id, metadata, command, self.services, expected_version)
-                    .await
-                    .map_err(Into::into)?;
-                return Ok(());
-            }
-
             self.cqrs
-                .execute_cached(
-                    &mut self.loaded,
-                    &id,
-                    metadata,
-                    command,
-                    self.services,
-                    expected_version,
-                )
+                .execute_cached(&mut self.loaded, &id, metadata, command, self.services)
                 .await
-                .map_err(Into::into)?;
-            Ok(())
+                .map_err(Into::into)
         })
     }
 }

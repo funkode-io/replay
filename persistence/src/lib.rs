@@ -46,7 +46,9 @@ pub use policy_status::{
 };
 pub use query::Query;
 pub use replay::{AggregatePolicy, Dispatch, ObservedEvent, Policy, TargetedCommand};
-pub use store::{CommitGate, CompactionOutcome, EventSink, EventStore, NoSink, OpenGate};
+pub use store::{
+    CommitGate, CompactionOutcome, EventSink, EventStore, NoSink, OpenGate, StreamHead,
+};
 pub use stream_scope::StreamScope;
 
 /// Convenience re-exports of the most commonly used types and traits across

@@ -485,6 +485,17 @@ assert_eq!(position.position().name, "Alice");
 assert_eq!(position.position().total_balance, 1_250.0); // 1000 - 250 + 500
 ```
 
+The last argument to `execute` controls optimistic locking. With `None`, Replay
+checks the version it loaded. If another writer wins, Replay reloads and runs
+the handler once more. A second race returns `Conflict`. Pass `Some(version)` to
+require that exact version without a retry.
+
+`execute`, `execute_bulk` and Policy service registration require a `Clone` command.
+`define_aggregate!` derives it by default. Keep cloning independent of batch size.
+Use `Arc<[T]>` for a shared batch or pass a handle that can reopen the source.
+For a one-shot command used only with `Aggregate::handle`, set
+`command_clone: false,` alongside `commands` to skip the derive.
+
 Swap `InMemoryEventStore` for `PostgresEventStore` and register
 `GlobalPositionProjection` to have the same numbers materialised inside the append
 transaction — the integration test
@@ -2815,7 +2826,10 @@ issuing commands**. It is the event-sourcing equivalent of a process manager or
 saga: given an event it returns zero or more [`Dispatch`]es — commands the runner
 executes against aggregates. No read model is derived; side effects happen through
 the aggregate write path so causation, idempotency, and optimistic locking are all
-inherited for free.
+inherited for free. On either lane, a concurrent write makes `Cqrs` retry just
+the affected command once. This leaves committed siblings alone and avoids a
+second call to `react` ([ADR-0037](docs/adr/0037-append-at-the-hydrated-stream-version.md),
+[concurrency tests](persistence/tests/it/policy_bulk_lane.rs)).
 
 The `Policy` trait lives in **`es-replay`**, the core crate: a rule is domain
 vocabulary, so declaring one needs neither `Cqrs` nor a store
@@ -3360,8 +3374,8 @@ The rules:
   returned. The segments before it stay committed with their work queued, as if the
   domain had issued them as separate commands. The aggregate is the checkpoint: its
   stream holds the committed prefix, so `handle_stream` decides where a rerun resumes.
-  The expected version is checked before the first segment only, and another writer
-  may append to the stream between segments.
+  Each segment checks the version left by the preceding commit. A competing write
+  between segments returns `Conflict` and leaves the committed prefix intact.
 - **External facts stay in tables.** The bulk lane is for decisions. A supplier's rows,
   a file's contents or another system's prices are input the domain reads when it
   decides, not events (see [Events record facts, not state](#events-record-facts-not-state)).
