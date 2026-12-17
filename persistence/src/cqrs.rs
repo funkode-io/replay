@@ -630,10 +630,8 @@ impl Cqrs<PostgresEventStore> {
     /// there once the command commits: [`execute`](Self::execute) with the load shared
     /// across commands.
     ///
-    /// What lets the bulk lane's worker dispatch every command a batch aims at one
-    /// stream with one load of its aggregate (ADR-0034). The load happens inside the
-    /// middleware chain, as in `execute`, so a middleware that stops the command stops
-    /// the load too.
+    /// The load happens after the middleware's before hooks, so a rejected command
+    /// leaves the stream unread.
     ///
     /// A cached instance is reused only while the stream's head is the one it was loaded
     /// or last appended at — compared by `stream_seq`, which a compaction does not reset,
@@ -660,58 +658,60 @@ impl Cqrs<PostgresEventStore> {
         let reused = cached
             .take()
             .filter(|loaded| loaded.aggregate.get_id() == id);
-        self.through_middleware::<A, _, _, _>(id, metadata, |metadata, gate| async move {
-            let mut loaded = match reused {
-                Some(loaded) if self.head_of::<A>(id).await? == loaded.head => loaded,
-                _ => self.fetch_loaded::<A>(id).await?,
-            };
-            let expected = expected_version.or(Some(loaded.head.version));
-            let gate_stopped = Arc::clone(&gate.stopped);
-            let mut wrote = false;
-            let appended = self
-                .handle_and_append::<A>(
-                    &mut loaded.aggregate,
-                    metadata,
-                    command,
-                    services,
-                    expected,
-                    gate,
-                    &mut wrote,
-                )
-                .await;
-            // A decision that wrote nothing — a refusal, a no-op, a handler's failure — met
-            // no version check, so it is only as good as the state it was decided on. Read
-            // the head again: a stream that moved while the handler decided makes the
-            // outcome a `Conflict`, and the caller retries on a fresh load. A decision that
-            // wrote was checked at its first event; and a commit gate that stopped the
-            // command has the last word, so a `Busy` there stays `Busy`.
-            let stopped_at_gate = gate_stopped.load(std::sync::atomic::Ordering::SeqCst);
-            if !wrote && !stopped_at_gate {
-                let now = self.head_of::<A>(id).await?;
-                if now != loaded.head {
-                    return Err(A::Error::from(
-                        crate::concurrency_error(
-                            id.clone().into(),
-                            loaded.head.version,
-                            now.version,
-                        )
-                        .with_operation("execute_cached"),
-                    ));
-                }
-            }
-            if let Some((version, count, event)) = appended? {
-                // The append was checked against the cached version, so the head moved by
-                // exactly what it wrote.
-                loaded.head = StreamHead {
-                    version,
-                    stream_seq: loaded.head.stream_seq + count,
-                    event: Some(event),
+        let loaded = self
+            .through_middleware::<A, _, _, _>(id, metadata, |metadata, gate| async move {
+                let mut loaded = match reused {
+                    Some(loaded) if self.head_of::<A>(id).await? == loaded.head => loaded,
+                    _ => self.fetch_loaded::<A>(id).await?,
                 };
-            }
-            *cached = Some(loaded);
-            Ok(())
-        })
-        .await
+                let expected = expected_version.or(Some(loaded.head.version));
+                let gate_stopped = Arc::clone(&gate.stopped);
+                let mut wrote = false;
+                let appended = self
+                    .handle_and_append::<A>(
+                        &mut loaded.aggregate,
+                        metadata,
+                        command,
+                        services,
+                        expected,
+                        gate,
+                        &mut wrote,
+                    )
+                    .await;
+                // A decision that wrote nothing — a refusal, a no-op, a handler's failure — met
+                // no version check, so it is only as good as the state it was decided on. Read
+                // the head again: a stream that moved while the handler decided makes the
+                // outcome a `Conflict`, and the caller retries on a fresh load. A decision that
+                // wrote was checked at its first event; and a commit gate that stopped the
+                // command has the last word, so a `Busy` there stays `Busy`.
+                let stopped_at_gate = gate_stopped.load(std::sync::atomic::Ordering::SeqCst);
+                if !wrote && !stopped_at_gate {
+                    let now = self.head_of::<A>(id).await?;
+                    if now != loaded.head {
+                        return Err(A::Error::from(
+                            crate::concurrency_error(
+                                id.clone().into(),
+                                loaded.head.version,
+                                now.version,
+                            )
+                            .with_operation("execute_cached"),
+                        ));
+                    }
+                }
+                if let Some((version, count, event)) = appended? {
+                    // The append was checked against the cached version, so the head moved by
+                    // exactly what it wrote.
+                    loaded.head = StreamHead {
+                        version,
+                        stream_seq: loaded.head.stream_seq + count,
+                        event: Some(event),
+                    };
+                }
+                Ok(loaded)
+            })
+            .await?;
+        *cached = Some(loaded);
+        Ok(())
     }
 
     /// The head of the stream at `id`; the default — version and place 0 — for a stream

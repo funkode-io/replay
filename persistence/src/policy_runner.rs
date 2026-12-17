@@ -61,11 +61,8 @@ trait AggregateExecutor: Send + Sync {
     ) -> BoxFuture<'a, Result<(), replay::Error>>;
 
     /// Open a session that executes commands against one instance of this aggregate,
-    /// loading it once: the bulk lane's grouped dispatch (ADR-0034).
-    fn session<'a>(
-        &'a self,
-        cqrs: &'a Cqrs<PostgresEventStore>,
-    ) -> Box<dyn bulk_lane::TargetSession + 'a>;
+    /// loading it once for a reaction or a bulk batch (ADR-0034).
+    fn session<'a>(&'a self, cqrs: &'a Cqrs<PostgresEventStore>) -> Box<dyn TargetSession + 'a>;
 }
 
 struct TypedExecutor<A: Aggregate> {
@@ -100,16 +97,147 @@ where
         })
     }
 
-    fn session<'a>(
-        &'a self,
-        cqrs: &'a Cqrs<PostgresEventStore>,
-    ) -> Box<dyn bulk_lane::TargetSession + 'a> {
-        Box::new(bulk_lane::TypedSession::<A> {
+    fn session<'a>(&'a self, cqrs: &'a Cqrs<PostgresEventStore>) -> Box<dyn TargetSession + 'a> {
+        Box::new(TypedSession::<A> {
             cqrs,
             services: &self.services,
             loaded: None,
         })
     }
+}
+
+/// Commands executed one after another against one aggregate instance, which is loaded
+/// once and kept between them.
+///
+/// [`AggregateExecutor::session`] opens one per target stream for an online reaction
+/// or bulk batch.
+trait TargetSession: Send {
+    fn execute<'s>(
+        &'s mut self,
+        dispatch: Dispatch,
+        metadata: Metadata,
+    ) -> BoxFuture<'s, Result<(), replay::Error>>;
+}
+
+/// The [`TargetSession`] of aggregate `A`.
+struct TypedSession<'a, A: Aggregate> {
+    cqrs: &'a Cqrs<PostgresEventStore>,
+    services: &'a A::Services,
+    /// The aggregate as the last command that committed left it, with its stream
+    /// version. Taken out while a command runs and put back only when it commits: a
+    /// command that fails, or whose future is dropped on a timeout, may have folded in
+    /// events whose append rolled back, so the next command loads the aggregate afresh.
+    loaded: Option<crate::cqrs::Loaded<A>>,
+}
+
+impl<A> TargetSession for TypedSession<'_, A>
+where
+    A: Aggregate + 'static,
+    A::Error: Into<replay::Error>,
+    A::StreamId: 'static,
+    A::Command: 'static,
+    A::Services: Send + Sync + 'static,
+{
+    fn execute<'s>(
+        &'s mut self,
+        dispatch: Dispatch,
+        metadata: Metadata,
+    ) -> BoxFuture<'s, Result<(), replay::Error>> {
+        Box::pin(async move {
+            let expected_version = dispatch.expected_version();
+            let (id, command) = dispatch.into_parts::<A>().map_err(|_| {
+                replay::Error::internal("policy dispatch payload type mismatch")
+                    .with_operation("policy_execute")
+            })?;
+
+            // A command that names the version it expects is decided as `execute` decides
+            // it — on the stream at that version — so it is never served from the cache,
+            // and the cached instance is dropped: this command may move the stream.
+            if expected_version.is_some() {
+                self.loaded = None;
+                self.cqrs
+                    .execute::<A>(&id, metadata, command, self.services, expected_version)
+                    .await
+                    .map_err(Into::into)?;
+                return Ok(());
+            }
+
+            self.cqrs
+                .execute_cached(
+                    &mut self.loaded,
+                    &id,
+                    metadata,
+                    command,
+                    self.services,
+                    expected_version,
+                )
+                .await
+                .map_err(Into::into)
+        })
+    }
+}
+
+#[derive(PartialEq, Eq, Hash)]
+struct DispatchTarget<S = String> {
+    aggregate_type: TypeId,
+    stream_id: S,
+}
+
+impl<'a> DispatchTarget<&'a str> {
+    fn of(dispatch: &'a Dispatch) -> Self {
+        // PostgreSQL keys streams by full text. Urn equality ignores optional components.
+        Self {
+            aggregate_type: dispatch.target(),
+            stream_id: dispatch.target_stream_id().as_str(),
+        }
+    }
+
+    fn into_owned(self) -> DispatchTarget {
+        DispatchTarget {
+            aggregate_type: self.aggregate_type,
+            stream_id: self.stream_id.to_owned(),
+        }
+    }
+}
+
+impl DispatchTarget {
+    fn as_borrowed(&self) -> DispatchTarget<&str> {
+        DispatchTarget {
+            aggregate_type: self.aggregate_type,
+            stream_id: &self.stream_id,
+        }
+    }
+}
+
+// Bound the number of retained aggregate instances independently of reaction fan-out.
+const MAX_REACTION_SESSIONS: usize = 16;
+
+#[derive(Default)]
+struct ReactionSessions<'a>(VecDeque<(DispatchTarget, Box<dyn TargetSession + 'a>)>);
+
+impl<'a> ReactionSessions<'a> {
+    fn position(&self, target: &DispatchTarget) -> Option<usize> {
+        self.0.iter().position(|(key, _)| key == target)
+    }
+
+    fn take(&mut self, target: &DispatchTarget) -> Option<Box<dyn TargetSession + 'a>> {
+        if let Some(index) = self.position(target) {
+            return self.0.remove(index).map(|(_, session)| session);
+        }
+        None
+    }
+
+    fn keep(&mut self, target: DispatchTarget, session: Box<dyn TargetSession + 'a>) {
+        if self.0.len() == MAX_REACTION_SESSIONS {
+            self.0.pop_front();
+        }
+        self.0.push_back((target, session));
+    }
+}
+
+struct SharedDispatch<'a, 's> {
+    sessions: &'s mut ReactionSessions<'a>,
+    target: DispatchTarget,
 }
 
 /// Postgres NOTIFY channel used to wake waiting policy tasks after an append.
@@ -1172,7 +1300,7 @@ impl PolicyRunner {
                 let identity = DispatchIdentity::of(ordinal, &dispatch);
                 concluded.dispatching(identity.clone());
                 let outcome = match delivery
-                    .execute_dispatch_within(global_position, &raw, dispatch)
+                    .execute_dispatch_within(global_position, &raw, dispatch, None)
                     .await
                 {
                     Ok(()) => None,
@@ -2740,6 +2868,10 @@ impl DispatchFailure {
         matches!(self, Self::Returned(e) if e.kind() == replay::ErrorKind::Busy)
     }
 
+    fn conflict(&self) -> bool {
+        matches!(self, Self::Returned(error) if error.kind() == replay::ErrorKind::Conflict)
+    }
+
     /// A timeout is retryable by construction: the runner has no evidence the
     /// command cannot succeed, only that it did not succeed in time.
     fn retryable(&self) -> bool {
@@ -3342,6 +3474,10 @@ impl PendingFailures {
         attempt.in_flight = None;
     }
 
+    fn resume(&self, number: u32) {
+        self.lock().number = number;
+    }
+
     /// A hold on a busy command opened at `since`.
     fn hold_opened(&self, since: Instant) {
         self.lock().held_since = Some(since);
@@ -3909,10 +4045,9 @@ impl Delivery<'_> {
     /// that *panics* is absorbed one level out, in [`Self::react_to_event`], which
     /// is the only failure this function cannot observe.
     ///
-    /// Parking happens once the delivery settles, not as each attempt produces a
-    /// failure: a retryable command forces another attempt for its siblings too,
-    /// and a permanently failing sibling would otherwise be parked once per
-    /// attempt (funkode-io/replay#209). What is parked is the settling attempt's outcome.
+    /// A shared conflict resumes at the failed dispatch with a fresh load. Other
+    /// retries restart the reaction. Parking waits for settlement so a permanent
+    /// failure is recorded only once (funkode-io/replay#209).
     /// The attempt's failures are buffered in `pending`, which belongs to
     /// [`Self::react_to_event`]: a panic in a later dispatch settles the delivery
     /// from out there, and the failures before it are parked rather than lost to
@@ -3946,22 +4081,45 @@ impl Delivery<'_> {
         let policy_name = self.policy_name;
         let mut attempt = 0;
         let mut hold: Option<Hold> = None;
+        let mut retry_shared_at = None;
+        let mut sessions = ReactionSessions::default();
+        let mut executed = 0usize;
         loop {
-            pending.begin(attempt);
-            let dispatches = policy.react_erased(raw);
-            let mut executed = 0usize;
+            let resume_at = retry_shared_at.take();
+            if resume_at.is_some() {
+                pending.resume(attempt);
+            } else {
+                pending.begin(attempt);
+                executed = 0;
+            }
+            let mut dispatches = policy.react_erased(raw).into_iter();
+            let mut ordinal = resume_at.unwrap_or(0);
+            let mut next = dispatches.nth(ordinal);
             let mut need_retry = false;
             let mut busy = None;
             // Whether the dispatch the hold is on came back with anything but busy.
             let mut held_dispatch_answered = false;
-            // Whether the held command's first answer out of busy was a transient
-            // failure, which starts the retry budget afresh from there.
-            let mut budget_starts_now = false;
 
-            for (ordinal, dispatch) in dispatches.into_iter().enumerate() {
+            while let Some(dispatch) = next {
                 let identity = DispatchIdentity::of(ordinal, &dispatch);
                 pending.dispatching(identity.clone());
-                let running = self.execute_dispatch_within(global_position, raw, dispatch);
+                let target = DispatchTarget::of(&dispatch).into_owned();
+                // Scan the existing reaction buffer to avoid a second, unbounded target index.
+                let share_load = resume_at == Some(ordinal)
+                    || sessions.position(&target).is_some()
+                    || dispatches
+                        .as_slice()
+                        .iter()
+                        .any(|next| target.as_borrowed() == DispatchTarget::of(next));
+                let running = self.execute_dispatch_within(
+                    global_position,
+                    raw,
+                    dispatch,
+                    share_load.then_some(SharedDispatch {
+                        sessions: &mut sessions,
+                        target,
+                    }),
+                );
                 // Inside a hold, a dispatch is raced against the worker standing down
                 // as the backoff is: a stand-down that waited for the dispatch could
                 // still advance the event, or park it, for a worker no longer leading.
@@ -3990,27 +4148,6 @@ impl Delivery<'_> {
                     }
                     Err(failure) if failure.busy() => {
                         busy = Some((identity, failure));
-                        break; // the reaction is tried again whole, like a retry
-                    }
-                    // Out of busy into a transient failure: the budget is the held
-                    // command's from here, whatever its siblings spent of it while it
-                    // was held — they ran every attempt, and it was reached only on
-                    // the ones they left it (ADR-0036: a fresh budget once it answers
-                    // anything else).
-                    Err(failure) if answers_the_hold && failure.retryable() => {
-                        tracing::warn!(
-                            policy          = %policy_name,
-                            event_id        = %raw.id,
-                            global_position,
-                            attempt,
-                            aggregate       = identity.aggregate_name,
-                            target          = %identity.target_stream_id,
-                            error           = %failure,
-                            "held policy dispatch is no longer busy but failed with a retryable \
-                             error; backing off before retry with a fresh budget"
-                        );
-                        need_retry = true;
-                        budget_starts_now = true;
                         break;
                     }
                     Err(failure) if failure.declined() => {
@@ -4024,7 +4161,16 @@ impl Delivery<'_> {
                             "policy dispatch declined by aggregate business rule; advancing cursor"
                         );
                     }
-                    Err(failure) if failure.retryable() && attempt < MAX_DISPATCH_RETRIES => {
+                    Err(failure)
+                        if failure.retryable()
+                            && (answers_the_hold || attempt < MAX_DISPATCH_RETRIES) =>
+                    {
+                        if answers_the_hold {
+                            attempt = 0;
+                        }
+                        if share_load && failure.conflict() {
+                            retry_shared_at = Some(ordinal);
+                        }
                         tracing::warn!(
                             policy          = %policy_name,
                             event_id        = %raw.id,
@@ -4044,6 +4190,12 @@ impl Delivery<'_> {
                         pending.push(identity, failure);
                     }
                 }
+                ordinal += 1;
+                next = dispatches.next();
+            }
+
+            if retry_shared_at.is_none() {
+                sessions = ReactionSessions::default();
             }
 
             if let Some((identity, failure)) = busy {
@@ -4111,10 +4263,6 @@ impl Delivery<'_> {
             if !need_retry {
                 self.park(global_position, raw, pending.take()).await?;
                 return Ok(executed);
-            }
-
-            if budget_starts_now {
-                attempt = 0;
             }
 
             // Exponential back-off: 100 ms, 200 ms, 400 ms, …
@@ -4199,17 +4347,52 @@ impl Delivery<'_> {
         Ok(())
     }
 
-    /// Execute one dispatch, bounded in time.
-    ///
-    /// Execute one dispatch, abandoning it after [`Self::dispatch_timeout`].
-    ///
-    /// Cancelling the future is all a timeout can do: work the reaction moved
-    /// onto another task keeps running, unobserved (ADR-0018).
-    async fn execute_dispatch_within(
-        &self,
+    async fn execute_dispatch<'a>(
+        &'a self,
         global_position: i64,
         raw: &PersistedEvent<Value>,
         dispatch: Dispatch,
+        shared: Option<SharedDispatch<'a, '_>>,
+    ) -> Result<(), replay::Error> {
+        let policy_name = self.policy_name;
+        let executor = self.executors.get(&dispatch.target()).ok_or_else(|| {
+            replay::Error::invalid_input(
+                "no services registered for the aggregate targeted by a policy dispatch",
+            )
+            .with_operation("policy_drain")
+            .with_context("policy", policy_name)
+            .with_context("aggregate", dispatch.aggregate_name())
+        })?;
+
+        let metadata = merge_dispatch_metadata(
+            causation_metadata(policy_name, global_position, raw),
+            dispatch.metadata().cloned(),
+        )
+        .map_err(|err| {
+            err.with_operation("policy_drain")
+                .with_context("policy", policy_name)
+                .with_context("aggregate", dispatch.aggregate_name())
+        })?;
+
+        let Some(SharedDispatch { sessions, target }) = shared else {
+            return executor.execute(self.cqrs, dispatch, metadata).await;
+        };
+
+        let previous = sessions.take(&target);
+        let mut session = previous.unwrap_or_else(|| executor.session(self.cqrs));
+        session.execute(dispatch, metadata).await?;
+        sessions.keep(target, session);
+        Ok(())
+    }
+
+    /// Cancelling the future is all a timeout can do: work the reaction moved
+    /// onto another task keeps running, unobserved (ADR-0018).
+    async fn execute_dispatch_within<'a>(
+        &'a self,
+        global_position: i64,
+        raw: &PersistedEvent<Value>,
+        dispatch: Dispatch,
+        shared: Option<SharedDispatch<'a, '_>>,
     ) -> Result<(), DispatchFailure> {
         let policy_name = self.policy_name;
         let limit = self.dispatch_timeout;
@@ -4220,14 +4403,7 @@ impl Delivery<'_> {
 
         match tokio::time::timeout(
             limit,
-            execute_dispatch(
-                self.cqrs,
-                self.executors,
-                policy_name,
-                global_position,
-                raw,
-                dispatch,
-            ),
+            self.execute_dispatch(global_position, raw, dispatch, shared),
         )
         .await
         {
@@ -5674,39 +5850,6 @@ async fn checkpoint_places(
     }
 
     Ok(kept)
-}
-
-async fn execute_dispatch(
-    cqrs: &Cqrs<PostgresEventStore>,
-    executors: &HashMap<TypeId, Arc<dyn AggregateExecutor>>,
-    policy_name: &str,
-    global_position: i64,
-    raw: &PersistedEvent<Value>,
-    dispatch: Dispatch,
-) -> Result<(), replay::Error> {
-    let executor = executors.get(&dispatch.target()).ok_or_else(|| {
-        replay::Error::invalid_input(
-            "no services registered for the aggregate targeted by a policy dispatch",
-        )
-        .with_operation("policy_drain")
-        .with_context("policy", policy_name)
-        .with_context("aggregate", dispatch.aggregate_name())
-    })?;
-
-    let aggregate_name = dispatch.aggregate_name();
-    let dispatch_metadata = dispatch.metadata().cloned();
-
-    let metadata = merge_dispatch_metadata(
-        causation_metadata(policy_name, global_position, raw),
-        dispatch_metadata,
-    )
-    .map_err(|err| {
-        err.with_operation("policy_drain")
-            .with_context("policy", policy_name)
-            .with_context("aggregate", aggregate_name)
-    })?;
-
-    executor.execute(cqrs, dispatch, metadata).await
 }
 
 /// Where a Policy is: a place per stream, and how far discovery has swept the log.

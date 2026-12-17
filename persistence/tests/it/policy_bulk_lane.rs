@@ -7,10 +7,12 @@
 //! `react`, dispatches grouped by target stream and deletes what it claimed. What is
 //! asserted is what a consumer and an operator can see: the commands each Policy
 //! dispatched and in what order, the rows of `policy_bulk_work`, and — for the grouped
-//! dispatch — how many times the target aggregate was loaded.
+//! dispatch — how many times the target aggregate was loaded. The same tally fixture
+//! exercises shared loads on the online lane.
 
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use futures::future::BoxFuture;
 use sqlx::PgPool;
@@ -434,6 +436,7 @@ define_aggregate! {
         commands: {
             Count { tag: String },
             CountIfOpen { tag: String },
+            AlwaysConflict { calls: Arc<Mutex<Vec<Instant>>>, delay: Duration },
             Touch {},
         },
         events: {
@@ -478,6 +481,11 @@ impl replay::Aggregate for Tally {
         }
         match command {
             TallyCommand::Count { tag } => Ok(vec![TallyEvent::Counted { tag }]),
+            TallyCommand::AlwaysConflict { calls, delay } => {
+                calls.lock().unwrap().push(Instant::now());
+                tokio::time::sleep(delay).await;
+                Err(replay::Error::conflict("persistent conflict"))
+            }
             // A decision that appends nothing when it refuses: what a stale instance
             // would get wrong without ever reaching the append's version check.
             TallyCommand::CountIfOpen { tag } if self.open => Ok(vec![TallyEvent::Counted { tag }]),
@@ -567,13 +575,68 @@ async fn commands_aimed_at_one_target_load_it_once_per_batch_postgres_test() {
     harness.shutdown().await;
 }
 
-/// Writes `outside` into the tally just before the second Tally command a Policy
-/// dispatches runs — between two commands of one target group, so the instance the group
-/// loaded is stale when the second one runs.
+const ONLINE_TALLY: &str = "online";
+
+fn count_twice_then_if_open(event: &ObservedEvent<ProbeEvent>) -> Vec<Dispatch> {
+    if !matches!(event.data, ProbeEvent::Pinged { .. }) {
+        return vec![];
+    }
+    let id = TallyUrn::new(ONLINE_TALLY).unwrap();
+    vec![
+        Dispatch::to::<Tally>(
+            id.clone(),
+            TallyCommand::Count {
+                tag: "first".into(),
+            },
+        ),
+        Dispatch::to::<Tally>(
+            id.clone(),
+            TallyCommand::Count {
+                tag: "second".into(),
+            },
+        ),
+        Dispatch::to::<Tally>(
+            id,
+            TallyCommand::CountIfOpen {
+                tag: "third".into(),
+            },
+        ),
+    ]
+}
+
+#[tokio::test]
+async fn online_reaction_loads_its_target_once_postgres_test() {
+    let _counting = count_tally_loads().await;
+    let harness = PolicyDaemonHarness::start("online_shared_load", |builder, policy| {
+        builder
+            .register_services::<Tally>(())
+            .register_policy_fn::<ProbeEvent, _>(
+                policy,
+                PolicySettings::new().starting_at(StartAt::Beginning),
+                count_twice_then_if_open,
+            )
+    })
+    .await;
+    let id = TallyUrn::new(ONLINE_TALLY).unwrap();
+    write_tally_event(harness.pool(), id.to_urn().as_ref(), &TallyEvent::Opened).await;
+    let trigger = harness.ping("trigger", "count").await;
+    harness.await_passed(trigger.global_position).await;
+
+    assert_eq!(
+        counted(&harness, ONLINE_TALLY).await,
+        ["opened", "first", "second", "third"]
+    );
+    assert_eq!(TALLY_LOADS.load(Ordering::SeqCst), 1);
+    harness.shutdown().await;
+}
+
+/// Writes to the tally before a selected policy dispatch runs, making the previously
+/// loaded instance stale.
 #[derive(Clone)]
 struct WriteBetweenCommands {
     pool: Arc<OnceLock<PgPool>>,
     tally_commands: Arc<AtomicUsize>,
+    before_dispatch: usize,
     outside: TallyEvent,
     /// Delete the stream first, so `outside` recreates it.
     recreate: bool,
@@ -584,6 +647,7 @@ impl WriteBetweenCommands {
         Self {
             pool: Arc::default(),
             tally_commands: Arc::default(),
+            before_dispatch: 2,
             outside,
             recreate: false,
         }
@@ -603,7 +667,7 @@ impl CommandMiddleware for WriteBetweenCommands {
             if context.stream_type() != "Tally" || context.causation().is_none() {
                 return Next::Continue;
             }
-            if self.tally_commands.fetch_add(1, Ordering::SeqCst) + 1 == 2 {
+            if self.tally_commands.fetch_add(1, Ordering::SeqCst) + 1 == self.before_dispatch {
                 let pool = self.pool.get().expect("the pool is set before any import");
                 let event = &self.outside;
                 if self.recreate {
@@ -632,6 +696,30 @@ impl CommandMiddleware for WriteBetweenCommands {
             Next::Continue
         })
     }
+}
+
+#[tokio::test]
+async fn online_reaction_reloads_after_an_outside_write_postgres_test() {
+    let _counting = count_tally_loads().await;
+    let middleware = WriteBetweenCommands {
+        before_dispatch: 3,
+        ..WriteBetweenCommands::writing(TallyEvent::Opened)
+    };
+    let pool = Arc::clone(&middleware.pool);
+    let harness = run_online_tally_reaction(
+        "online_stale_load",
+        middleware,
+        pool,
+        count_twice_then_if_open,
+    )
+    .await;
+
+    assert_eq!(
+        counted(&harness, ONLINE_TALLY).await,
+        ["first", "second", "opened", "third"]
+    );
+    assert_eq!(TALLY_LOADS.load(Ordering::SeqCst), 2);
+    harness.shutdown().await;
 }
 
 /// A write by anybody else between two grouped commands of one target is not decided
@@ -931,19 +1019,31 @@ async fn a_recreated_stream_is_not_mistaken_for_the_cached_one_postgres_test() {
     harness.shutdown().await;
 }
 
-/// Arms [`OPEN_WHILE_DECIDING`] for the second command the `even` tally receives.
-#[derive(Clone, Default)]
-struct ArmOnSecondCommand {
+#[derive(Clone)]
+struct OpenTallyDuringDecisions {
     pool: Arc<OnceLock<PgPool>>,
     tally_commands: Arc<AtomicUsize>,
+    decisions: std::ops::RangeInclusive<usize>,
 }
 
-impl CommandMiddleware for ArmOnSecondCommand {
+impl OpenTallyDuringDecisions {
+    fn new(decisions: std::ops::RangeInclusive<usize>) -> Self {
+        Self {
+            pool: Arc::default(),
+            tally_commands: Arc::default(),
+            decisions,
+        }
+    }
+}
+
+impl CommandMiddleware for OpenTallyDuringDecisions {
     fn before<'a>(&'a self, context: CommandContextMut<'a>) -> BoxFuture<'a, Next> {
         Box::pin(async move {
             if context.stream_type() == "Tally"
                 && context.causation().is_some()
-                && self.tally_commands.fetch_add(1, Ordering::SeqCst) + 1 == 2
+                && self
+                    .decisions
+                    .contains(&(self.tally_commands.fetch_add(1, Ordering::SeqCst) + 1))
             {
                 *OPEN_WHILE_DECIDING
                     .lock()
@@ -955,6 +1055,208 @@ impl CommandMiddleware for ArmOnSecondCommand {
     }
 }
 
+async fn run_online_reaction_with_outside_open_during_second_decision(
+    label: &str,
+    react: fn(&ObservedEvent<ProbeEvent>) -> Vec<Dispatch>,
+) -> PolicyDaemonHarness {
+    let middleware = OpenTallyDuringDecisions::new(2..=2);
+    let pool = Arc::clone(&middleware.pool);
+    run_online_tally_reaction(label, middleware, pool, react).await
+}
+
+async fn run_online_tally_reaction(
+    label: &str,
+    middleware: impl CommandMiddleware + 'static,
+    pool: Arc<OnceLock<PgPool>>,
+    react: fn(&ObservedEvent<ProbeEvent>) -> Vec<Dispatch>,
+) -> PolicyDaemonHarness {
+    let harness =
+        PolicyDaemonHarness::start_with_middleware(label, middleware, move |builder, policy| {
+            builder
+                .register_services::<Tally>(())
+                .register_policy_fn::<ProbeEvent, _>(
+                    policy,
+                    PolicySettings::new().starting_at(StartAt::Beginning),
+                    react,
+                )
+        })
+        .await;
+    pool.set(harness.pool().clone())
+        .expect("the pool is set once");
+    let trigger = harness.ping("trigger", "count").await;
+    harness.await_passed(trigger.global_position).await;
+    harness
+}
+
+#[tokio::test]
+async fn online_reaction_retries_a_shared_target_conflict_postgres_test() {
+    let _counting = count_tally_loads().await;
+    let harness = run_online_reaction_with_outside_open_during_second_decision(
+        "online_shared_race",
+        count_twice_then_if_open,
+    )
+    .await;
+
+    assert_eq!(
+        counted(&harness, ONLINE_TALLY).await,
+        ["first", "opened", "second", "third"]
+    );
+    assert_eq!(TALLY_LOADS.load(Ordering::SeqCst), 2);
+    assert_eq!(harness.parked_row_count().await, 0);
+    harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn online_reaction_retries_two_outside_writes_without_replaying_siblings_postgres_test() {
+    let _counting = count_tally_loads().await;
+    let middleware = OpenTallyDuringDecisions::new(2..=3);
+    let pool = Arc::clone(&middleware.pool);
+    let harness = run_online_tally_reaction(
+        "online_repeated_race",
+        middleware,
+        pool,
+        count_twice_then_if_open,
+    )
+    .await;
+
+    assert_eq!(
+        counted(&harness, ONLINE_TALLY).await,
+        ["first", "opened", "opened", "second", "third"]
+    );
+    assert_eq!(TALLY_LOADS.load(Ordering::SeqCst), 3);
+    assert_eq!(harness.parked_row_count().await, 0);
+    harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn online_contention_parks_the_last_dispatch_and_preserves_prior_failures_postgres_test() {
+    let _counting = count_tally_loads().await;
+    let middleware = OpenTallyDuringDecisions::new(3..=6);
+    let pool = Arc::clone(&middleware.pool);
+    let harness = run_online_tally_reaction("online_contention", middleware, pool, |event| {
+        let mut dispatches = count_twice_then_if_open(event);
+        if !dispatches.is_empty() {
+            dispatches.insert(
+                0,
+                Dispatch::to::<Probe>(
+                    ProbeUrn::new("refused").unwrap(),
+                    ProbeCommand::Refuse {
+                        reason: "permanent".into(),
+                    },
+                ),
+            );
+        }
+        dispatches
+    })
+    .await;
+
+    assert_eq!(
+        counted(&harness, ONLINE_TALLY).await,
+        ["first", "second", "opened", "opened", "opened", "opened"]
+    );
+    let parked = harness.dead_letters().await;
+    assert_eq!(parked.len(), 2);
+    assert_eq!(parked[0].dispatch_ordinal, Some(0));
+    assert_eq!(parked[0].error_kind, "Invalid Input");
+    assert_eq!(parked[1].dispatch_ordinal, Some(3));
+    assert_eq!(parked[1].error_kind, "Conflict");
+    harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn shared_conflicts_spend_four_attempts_with_backoff_on_both_lanes_postgres_test() {
+    let _counting = count_tally_loads().await;
+    let delay = Duration::from_millis(600);
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let handler_calls = Arc::clone(&calls);
+    let harness = PolicyDaemonHarness::start("shared_conflicts", move |builder, policy| {
+        let calls = Arc::clone(&handler_calls);
+        builder
+            .register_services::<Tally>(())
+            .register_policy_fn::<ProbeEvent, _>(
+                policy,
+                PolicySettings::new()
+                    .starting_at(StartAt::Beginning)
+                    .on_lanes(Lanes::Both)
+                    .with_dispatch_timeout(Duration::from_secs(1)),
+                move |event| {
+                    let ProbeEvent::Pinged { tag } = &event.data else {
+                        return vec![];
+                    };
+                    let id = TallyUrn::new(tag).unwrap();
+                    vec![
+                        Dispatch::to::<Tally>(
+                            id.clone(),
+                            TallyCommand::Count {
+                                tag: "first".into(),
+                            },
+                        ),
+                        Dispatch::to::<Tally>(
+                            id,
+                            TallyCommand::AlwaysConflict {
+                                delay,
+                                calls: Arc::clone(&calls),
+                            },
+                        ),
+                    ]
+                },
+            )
+    })
+    .await;
+    harness.await_bulk_registration(harness.policy_name()).await;
+    let trigger = harness.ping("trigger", "online").await;
+    harness.await_passed(trigger.global_position).await;
+    let online = std::mem::take(&mut *calls.lock().unwrap());
+    harness.bulk_import("import", &["bulk".into()]).await;
+    let parked = harness.await_dead_letters(2).await;
+    let bulk = std::mem::take(&mut *calls.lock().unwrap());
+
+    for (lane, attempts) in [("online", online), ("bulk", bulk)] {
+        assert_eq!(attempts.len(), 4, "{lane}");
+        for (pair, ms) in attempts.windows(2).zip([100, 200, 400]) {
+            assert!(
+                pair[1] - pair[0] >= delay + Duration::from_millis(ms),
+                "{lane} retry before {ms}ms"
+            );
+        }
+        assert_eq!(counted(&harness, lane).await, ["first"]);
+    }
+    assert_eq!(parked.len(), 2);
+    for row in parked {
+        assert_eq!(row.dispatch_ordinal, Some(1));
+        assert_eq!(row.error_kind, "Conflict");
+    }
+    harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn online_reaction_keeps_one_off_targets_unconditional_postgres_test() {
+    let _counting = count_tally_loads().await;
+    let harness = run_online_reaction_with_outside_open_during_second_decision(
+        "online_one_off_race",
+        |event| {
+            if !matches!(event.data, ProbeEvent::Pinged { .. }) {
+                return vec![];
+            }
+            ["first", "second"]
+                .map(|target| {
+                    Dispatch::to::<Tally>(
+                        TallyUrn::new(target).unwrap(),
+                        TallyCommand::Count { tag: target.into() },
+                    )
+                })
+                .into()
+        },
+    )
+    .await;
+
+    assert_eq!(counted(&harness, "first").await, ["first"]);
+    assert_eq!(counted(&harness, "second").await, ["opened", "second"]);
+    assert_eq!(TALLY_LOADS.load(Ordering::SeqCst), 2);
+    assert_eq!(harness.parked_row_count().await, 0);
+    harness.shutdown().await;
+}
+
 /// A write landing while the handler decides — after the head was checked — does not
 /// let a refusal decided on the stale instance stand: the head is read again after a
 /// decision that appended nothing, the refusal becomes a conflict, and the retry counts
@@ -962,7 +1264,7 @@ impl CommandMiddleware for ArmOnSecondCommand {
 #[tokio::test]
 async fn a_refusal_raced_by_a_write_is_retried_postgres_test() {
     let _counting = count_tally_loads().await;
-    let middleware = ArmOnSecondCommand::default();
+    let middleware = OpenTallyDuringDecisions::new(2..=2);
     let pool = Arc::clone(&middleware.pool);
     let harness = PolicyDaemonHarness::start_with_middleware(
         "grouped_raced",
