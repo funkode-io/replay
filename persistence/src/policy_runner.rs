@@ -5485,21 +5485,8 @@ async fn read_stream(
     place: i64,
     limit: u32,
 ) -> Result<Vec<StreamEvent>, replay::Error> {
-    let mut qb: QueryBuilder<Postgres> = QueryBuilder::new(
-        "SELECT id, data, metadata, stream_id, type, version, created, aggregate_version, \
-         global_position, stream_seq, compacted_snapshot, lane = 'online' AND COALESCE((",
-    );
-    // As a predicate NULL means no match; read as a value it must be collapsed. A
-    // bulk-lane row matches no online Policy's filter, whatever the filter says: the bulk
-    // lane reaches Policies through its own queue, never through this feed (ADR-0034).
-    PostgresEventStore::add_filters(&mut qb, filter);
-    qb.push("), FALSE) AS matches_filter FROM events WHERE stream_id = ");
-    qb.push_bind(stream_id.to_string());
-    qb.push(" AND stream_seq > ");
-    qb.push_bind(place);
-    qb.push(" ORDER BY stream_seq ASC LIMIT ");
-    qb.push_bind(limit as i64);
-
+    let mut qb = QueryBuilder::new("");
+    push_stream_read(&mut qb, filter, stream_id, place, limit);
     let rows = qb.build().fetch_all(pool).await.map_err(crate::db_error)?;
 
     let mut events = Vec::with_capacity(rows.len());
@@ -5524,6 +5511,29 @@ async fn read_stream(
     }
 
     Ok(events)
+}
+
+fn push_stream_read(
+    qb: &mut QueryBuilder<Postgres>,
+    filter: StreamFilter,
+    stream_id: &str,
+    place: i64,
+    limit: u32,
+) {
+    qb.push(
+        "SELECT id, data, metadata, stream_id, type, version, created, aggregate_version, \
+         global_position, stream_seq, compacted_snapshot, lane = 'online' AND COALESCE((",
+    );
+    // As a predicate NULL means no match; read as a value it must be collapsed. A
+    // bulk-lane row matches no online Policy's filter, whatever the filter says: the bulk
+    // lane reaches Policies through its own queue, never through this feed (ADR-0034).
+    PostgresEventStore::add_scoped_filters(qb, filter, Some(stream_id));
+    qb.push("), FALSE) AS matches_filter FROM events WHERE stream_id = ");
+    qb.push_bind(stream_id);
+    qb.push(" AND stream_seq > ");
+    qb.push_bind(place);
+    qb.push(" ORDER BY stream_seq ASC LIMIT ");
+    qb.push_bind(limit as i64);
 }
 
 /// One event of one stream, and whether this Policy reacts to it.
@@ -9311,6 +9321,80 @@ mod progress_tests {
             .map(|plans| plans.iter().map(|p| rows_examined(p, relation)).sum())
             .unwrap_or_default();
         own + children
+    }
+
+    #[tokio::test]
+    async fn a_stream_read_checks_only_its_own_type_postgres_test() {
+        let (pool, _container) = start_postgres().await;
+        append_streams_of(&pool, "Probe", "urn:probe:other", 2_000).await;
+        let stream = "urn:probe:target";
+        append_events(&pool, stream, 5).await;
+        sqlx::query("ANALYZE streams, events")
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        let mut tx = pool.begin().await.unwrap();
+        let by_type = crate::StreamFilter::ForStreamTypes(vec!["Probe".into()]);
+        for filter in [by_type.clone(), by_type.and(crate::StreamFilter::All)] {
+            // EXPLAIN with bound parameters alone substitutes their values even in
+            // force_generic_plan mode. EXPLAIN EXECUTE exercises the cached plan.
+            let mut qb = sqlx::QueryBuilder::new("PREPARE probe_read AS ");
+            super::push_stream_read(&mut qb, filter, stream, 0, 5);
+            sqlx::query(qb.sql()).execute(&mut *tx).await.unwrap();
+            for mode in [
+                "SET LOCAL plan_cache_mode = force_custom_plan",
+                "SET LOCAL plan_cache_mode = force_generic_plan",
+            ] {
+                sqlx::query(mode).execute(&mut *tx).await.unwrap();
+                let plan: serde_json::Value = sqlx::query_scalar(
+                    "EXPLAIN (ANALYZE, FORMAT JSON) EXECUTE probe_read(\
+                     'urn:probe:target', ARRAY['Probe'], 'urn:probe:target', 0, 5)",
+                )
+                .fetch_one(&mut *tx)
+                .await
+                .unwrap();
+                let root = &plan[0]["Plan"];
+                assert_eq!(root["Actual Rows"].as_f64(), Some(5.0));
+                let examined = rows_examined(root, "streams");
+                assert_eq!(
+                    examined, 1.0,
+                    "{mode}: expected one stream lookup\n{plan:#}"
+                );
+            }
+            sqlx::query("DEALLOCATE probe_read")
+                .execute(&mut *tx)
+                .await
+                .unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn a_stream_read_filters_delivery_without_skipping_places_postgres_test() {
+        use crate::StreamFilter::{AfterVersion, ForStreamTypes};
+
+        let (pool, _container) = start_postgres().await;
+        let stream = "urn:probe:target";
+        append_events(&pool, stream, 5).await;
+        let matching = ForStreamTypes(vec!["Ledger".into(), "Probe".into()]);
+        let other = ForStreamTypes(vec!["Ledger".into()]);
+        for (filter, expected) in [
+            (matching.clone(), [true, true]),
+            (other.clone(), [false, false]),
+            (ForStreamTypes(vec![]), [false, false]),
+            (matching.and(AfterVersion(2)), [false, true]),
+            (other.clone().or(AfterVersion(2)), [false, true]),
+            (!other, [true, true]),
+        ] {
+            let events = super::read_stream(&pool, filter, stream, 1, 2)
+                .await
+                .unwrap();
+            let seen: Vec<_> = events
+                .iter()
+                .map(|e| (e.stream_seq, e.delivered.is_some()))
+                .collect();
+            assert_eq!(seen, [(2, expected[0]), (3, expected[1])]);
+        }
     }
 
     /// A Policy filtered by stream type compares only the streams of those types, and

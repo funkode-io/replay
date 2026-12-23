@@ -397,6 +397,14 @@ impl PostgresEventStore {
     }
 
     pub(crate) fn add_filters(query_builder: &mut QueryBuilder<Postgres>, filter: StreamFilter) {
+        Self::add_scoped_filters(query_builder, filter, None);
+    }
+
+    pub(crate) fn add_scoped_filters(
+        query_builder: &mut QueryBuilder<Postgres>,
+        filter: StreamFilter,
+        only_stream: Option<&str>,
+    ) {
         match filter {
             StreamFilter::All => {
                 query_builder.push(" 1 = 1");
@@ -407,11 +415,23 @@ impl PostgresEventStore {
                     .push_bind(stream_id.to_string());
             }
             StreamFilter::ForStreamTypes(stream_types) => {
+                // In a SELECT list, Postgres can materialize every id of a type even
+                // when the outer query reads a single stream (replay#366).
+                if let Some(id) = only_stream {
+                    query_builder
+                        .push(" EXISTS (SELECT 1 FROM streams WHERE id = ")
+                        .push_bind(id)
+                        .push(" AND type = ANY(")
+                        .push_bind(stream_types)
+                        .push("))");
+                    return;
+                }
+
                 query_builder.push(" stream_id IN (select id from streams where type IN (");
 
                 let mut separated = query_builder.separated(", ");
 
-                for stream_type in stream_types.clone().into_iter() {
+                for stream_type in stream_types {
                     separated.push_bind(stream_type);
                 }
 
@@ -451,29 +471,29 @@ impl PostgresEventStore {
             }
             StreamFilter::And(left, right) => {
                 query_builder.push(" (");
-                Self::add_filters(query_builder, *left);
+                Self::add_scoped_filters(query_builder, *left, only_stream);
                 query_builder.push(")");
 
                 query_builder.push(" AND ");
 
                 query_builder.push(" (");
-                Self::add_filters(query_builder, *right);
+                Self::add_scoped_filters(query_builder, *right, only_stream);
                 query_builder.push(")");
             }
             StreamFilter::Or(left, right) => {
                 query_builder.push(" (");
-                Self::add_filters(query_builder, *left);
+                Self::add_scoped_filters(query_builder, *left, only_stream);
                 query_builder.push(")");
 
                 query_builder.push(" OR ");
 
                 query_builder.push(" (");
-                Self::add_filters(query_builder, *right);
+                Self::add_scoped_filters(query_builder, *right, only_stream);
                 query_builder.push(")");
             }
             StreamFilter::Not(filter) => {
                 query_builder.push(" NOT (");
-                Self::add_filters(query_builder, *filter);
+                Self::add_scoped_filters(query_builder, *filter, only_stream);
                 query_builder.push(")");
             }
         }
